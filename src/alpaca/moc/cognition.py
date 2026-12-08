@@ -332,6 +332,129 @@ def _input_tokens(inputs, source, shape):
     return tokens
 
 
+class SpatialTokenCognition(Cog1D):
+    """Contains a vector space hidden state with a new token, token spatial embedding, and a replacement token predicted every feed forward. After prediction is complete, attention is performed on every new token with every existing token and spatial embedding of the new token."""
+
+    _version = 2
+
+    inputs_tokens = True
+    fixed_publication_rate = True
+
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]], hidden_size: int = 64, *, capacity: int = 16, codebook_size: int = 128, position_dims: int = 3):
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("interval must be finite and positive.")
+        if any(type(n) is not int or n <= 0 for n in (hidden_size, capacity, codebook_size, position_dims)):
+            raise ValueError("Workspace dimensions and codebook size must be positive integers.")
+        layouts = _token_layouts(incoming)
+        proposal = nn.Sequential(nn.Linear(sum(prod(shape) for shape in layouts.values()) + hidden_size, hidden_size), nn.GELU())
+        super().__init__(proposal, name, interval, hidden_shape=hidden_size, gates=outgoing)
+        self.input_shapes = layouts
+        self.capacity = capacity
+        self.codebook = nn.Embedding(codebook_size, hidden_size)
+        self.id_head = nn.Linear(hidden_size, codebook_size)
+        self.position_head = nn.Linear(hidden_size, position_dims)
+        self.position_features = nn.Linear(position_dims, hidden_size, bias=False)
+        self.write_query = nn.Linear(hidden_size, hidden_size)
+        self.write_content = nn.Linear(2 * hidden_size, hidden_size)
+        ids, positions = self._random_tokens((capacity,))
+        self.register_buffer("token_ids", ids)
+        self.register_buffer("positions", positions)
+        self.register_buffer("contents", self.hidden.new_zeros((capacity, hidden_size)))
+
+    def _random_tokens(self, shape):
+        ids = torch.randint(self.codebook.num_embeddings, shape, device=self.hidden.device)
+        positions = self.hidden.new_empty((*shape, self.position_head.out_features)).normal_()
+        return ids, positions
+
+    def init_hidden(self, hidden: torch.Tensor | None = None) -> None:
+        """Start a full random workspace for each supplied batch item."""
+        super().init_hidden(hidden)
+        shape = (*self.hidden.shape[:-1], self.capacity)
+        self.token_ids, self.positions = self._random_tokens(shape)
+        self.contents = self.hidden.new_zeros((*shape, self.hidden.size(-1)))
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args):
+        # Version 1 stored full embeddings and used -1 for unoccupied slots.
+        if local_metadata.get("version", 1) < 2 and prefix + "token_ids" in state_dict:
+            ids = state_dict[prefix + "token_ids"]
+            empty = ids < 0
+            seed_ids, seed_positions = self._random_tokens(ids.shape)
+            codebook = state_dict[prefix + "codebook.weight"]
+            offsets = state_dict[prefix + "contents"] - codebook[ids.clamp_min(0)]
+            state_dict[prefix + "contents"] = offsets.masked_fill(empty.unsqueeze(-1), 0)
+            state_dict[prefix + "token_ids"] = torch.where(empty, seed_ids.to(ids), ids)
+            positions = state_dict[prefix + "positions"]
+            state_dict[prefix + "positions"] = torch.where(empty.unsqueeze(-1), seed_positions.to(positions), positions)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    def detach_state(self) -> None:
+        """Retain the current occurrences at a truncated training boundary."""
+        self.hidden = self.hidden.detach()
+        self.positions = self.positions.detach()
+        self.contents = self.contents.detach()
+
+    @staticmethod
+    def _scores(query, values):
+        return (values * query.unsqueeze(-2)).sum(-1) / math.sqrt(values.size(-1))
+
+    @staticmethod
+    def _read(scores, values):
+        return (scores.softmax(-1).unsqueeze(-1) * values).sum(-2)
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        messages = [_input_tokens(inputs, source, shape).flatten(-2) for source, shape in self.input_shapes.items()]
+        batch = torch.broadcast_shapes(self.hidden.shape[:-1], *(message.shape[:-1] for message in messages))
+        proposal = self.model(torch.cat([x.expand(*batch, -1) for x in (*messages, self.hidden)], dim=-1))
+        ids = self.token_ids.expand(*batch, -1)
+        positions = self.positions.expand(*batch, -1, -1)
+        offsets = self.contents.expand(*batch, -1, -1)
+        contents = self.codebook(ids) + offsets
+        values = contents + self.position_features(positions)
+
+        # Choose the victim first, but keep it readable until both predictions finish.
+        removal_scores = self._scores(self.write_query(proposal), values)
+        victim = removal_scores.argmax(-1, keepdim=True)
+        mask = torch.zeros_like(removal_scores).scatter_(-1, victim, 1)
+        replace = mask
+        if self.training:
+            probabilities = removal_scores.softmax(-1)
+            replace = mask + (probabilities - probabilities.detach())
+        write = proposal + (replace.unsqueeze(-1) * values).sum(-2)
+
+        id_context = self._read(self._scores(write, values), values)
+        logits = self.id_head(write + id_context)
+        token_id = logits.argmax(-1)
+        embedding = self.codebook(token_id)
+        embedding_gradient = torch.zeros_like(embedding)
+        if self.training:
+            probabilities = logits.softmax(-1)
+            embedding_gradient = (probabilities - probabilities.detach()) @ self.codebook.weight
+            embedding = embedding + embedding_gradient
+        position_query = write + embedding
+        position_context = self._read(self._scores(position_query, values), values)
+        position = self.position_head(position_query + position_context)
+
+        displacement = positions - position.unsqueeze(-2)
+        scores = self._scores(position_query, contents) - displacement.square().sum(-1)
+        context = self._read(scores, contents + self.position_features(displacement))
+        offset = self.write_content(torch.cat([write, context], dim=-1)) + embedding_gradient
+
+        ids = torch.where(mask.bool(), token_id.unsqueeze(-1), ids)
+        positions = torch.lerp(positions, position.unsqueeze(-2), replace.unsqueeze(-1))
+        offsets = torch.lerp(offsets, offset.unsqueeze(-2), replace.unsqueeze(-1))
+        values = self.codebook(ids) + offsets + self.position_features(positions)
+        hidden = self._read(self._scores(proposal, values), values)
+        candidates = {}
+        for target, head in self._token_heads.items():
+            slots = head(values)  # [..., capacity, output slots, output width]
+            queries = head(hidden) + self._gates[target].slot_embeddings
+            scores = (slots * queries.unsqueeze(-3)).sum(-1) / math.sqrt(slots.size(-1))
+            candidates[target] = (scores.softmax(-2).unsqueeze(-1) * slots).sum(-3)
+        outputs = self._gate_outputs(candidates, inputs)
+        self.token_ids, self.positions, self.contents, self.hidden = ids, positions, offsets, hidden
+        return outputs
+
+
 class DiffusionCognition(Cog1D):
     """Denoise a spatial latent once per publication period and read it with a patch ViT.
 
