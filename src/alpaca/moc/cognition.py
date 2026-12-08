@@ -3,6 +3,7 @@ from collections.abc import Callable, Mapping, Sequence
 from math import prod
 import math
 from typing import Any, cast
+from torchvision.models import ViT_B_16_Weights, vit_b_16
 
 import torch
 from torch import nn
@@ -233,4 +234,53 @@ class GRUCognition(Cog1D):
         if x.ndim == 2 and hidden.ndim == 1:
             hidden = hidden.expand(x.shape[0], -1)
         tokens, self.hidden = self._unfuse(self.model(x, hidden))
+        return self._gate_outputs(tokens, inputs)
+
+class ViTCognition(Cog1D):
+    """Fuse a ViT-B/16 image embedding with optional auxiliary vectors."""
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int, int]], outgoing: Mapping[str, int | tuple[int, int]], hidden_size: int, *, weights: ViT_B_16_Weights | None = ViT_B_16_Weights.DEFAULT) -> None:
+        if "main" not in incoming:
+            raise ValueError("incoming must declare a 'main' image input.")
+        image_shape = incoming["main"]
+        if not isinstance(image_shape, tuple) or len(image_shape) != 3 or any(type(value) is not int or value <= 0 for value in image_shape):
+            raise ValueError("The 'main' input must declare a positive (channels, height, width) shape.")
+        if image_shape != (3, 224, 224):
+            raise ValueError("ViT-B/16 requires 'main' to have shape (3, 224, 224).")
+        if type(hidden_size) is not int or hidden_size <= 0:
+            raise ValueError("hidden_size must be a positive integer.")
+
+        auxiliary: dict[str, int] = {}
+        for source, width in incoming.items():
+            if source == "main":
+                continue
+            if type(width) is not int or width <= 0:
+                raise ValueError("Auxiliary ViT inputs must declare positive vector widths.")
+            auxiliary[source] = width
+
+        model = vit_b_16(weights=weights)
+        feature_size = model.hidden_dim
+        model.heads = nn.Sequential(nn.Identity())
+        super().__init__(model=model, name=name, interval=interval, hidden_shape=hidden_size, gates=outgoing)
+        self.image_shape = image_shape
+        self.input_names = tuple(sorted(auxiliary))
+        self.fc1 = nn.Linear(feature_size + sum(auxiliary.values()), hidden_size)
+
+    def _fuse(self, inputs: dict[str, torch.Tensor], hidden: object) -> torch.Tensor:
+        image = inputs["main"]
+        if image.ndim in (1, 2) and image.shape[-1] == prod(self.image_shape):
+            image = image.reshape(*image.shape[:-1], *self.image_shape)
+        elif image.ndim not in (3, 4) or image.shape[-3:] != self.image_shape:
+            raise ValueError(f"Input 'main' must have image shape {self.image_shape} or flat width {prod(self.image_shape)}.")
+        return image
+
+    def forward(self, inputs: dict[str, Any]):
+        regular = self._communication_inputs(inputs)
+        image = self._fuse(regular, self.hidden)
+        unbatched = image.ndim == 3
+        features = self.model(image.unsqueeze(0) if unbatched else image)
+        if unbatched:
+            features = features.squeeze(0)
+        if self.input_names:
+            features = torch.cat([features, *(regular[source] for source in self.input_names)], dim=-1)
+        tokens, self.hidden = self._unfuse(self.fc1(features))
         return self._gate_outputs(tokens, inputs)

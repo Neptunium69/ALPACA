@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="532" height="144" viewBox="0 0 532 144"
+     role="img" aria-labelledby="alpaca-title alpaca-desc">
+  <title id="alpaca-title">ALPACA</title>
+  <desc id="alpaca-desc">A cute, geometric alpaca with a long chamfered face,
+    circuit-inspired fleece details, and an angular ALPACA wordmark.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #alpaca-wordmark { stroke: #f3eee5; }
+    }
+  </style>
+  <defs>
+    <path id="alpaca-letter-a"
+          d="M5 56 L25 6 H29 L49 56 M14 38 H40"/>
+  </defs>
+
+  <g id="alpaca-mark" transform="translate(4 5)">
+    <g fill="#e98b6f">
+      <path d="M40 46 L29 41 Q20 36 20 25 V14 Q20 5 28 4
+               L36 10 Q48 21 46 40 Z"/>
+      <path d="M86 40 Q84 21 96 10 L104 4 Q112 5 112 14 V25
+               Q112 36 103 41 L92 46 Z"/>
+      <path d="M64 29 L76 24 L89 33 L101 31 L110 46 L120 51
+               L119 68 L126 78 L115 92 L116 105 L98 112 L91 123
+               L72 122 L62 130 L44 121 L31 123 L21 107 L10 101
+               L13 82 L5 71 L19 56 L18 43 L37 37 L45 26 Z"/>
+    </g>
+
+    <g fill="#f8b7a5">
+      <path d="M27 13 L35 19 L40 35 L33 30 L28 23 Z"/>
+      <path d="M101 13 L93 19 L88 35 L95 30 L100 23 Z"/>
+    </g>
+
+    <g fill="none" stroke="#fff3df" stroke-width="2.4"
+       stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 69 H28 L35 76"/>
+      <path d="M110 65 H101 L95 71"/>
+      <path d="M111 91 H102 L96 85"/>
+    </g>
+    <g fill="#fff3df">
+      <circle cx="18" cy="69" r="2.8"/>
+      <circle cx="110" cy="65" r="2.8"/>
+      <circle cx="111" cy="91" r="2.8"/>
+    </g>
+
+    <path fill="#fff3df"
+          d="M43 51 L53 43 H75 L85 51 L92 69 L88 102 L76 116
+             H52 L40 102 L36 69 Z"/>
+
+    <g fill="none" stroke="#f2a4a0" stroke-width="3.2" stroke-linecap="round">
+      <path d="M41 91 H47"/>
+      <path d="M81 91 H87"/>
+    </g>
+
+    <g fill="#18343b">
+      <rect x="47.5" y="73" width="7" height="9" rx="2"/>
+      <rect x="73.5" y="73" width="7" height="9" rx="2"/>
+    </g>
+    <g fill="#fff">
+      <rect x="49.2" y="74.5" width="1.7" height="2.2" rx=".5"/>
+      <rect x="75.2" y="74.5" width="1.7" height="2.2" rx=".5"/>
+    </g>
+
+    <path fill="#f8dcc8"
+          d="M52 92 L58 87 H70 L76 92 V100 L70 106 H58 L52 100 Z"/>
+    <path fill="#18343b"
+          d="M60 92 L64 90 L68 92 L67 96 H61 Z"/>
+    <path d="M64 96 V98 M64 98 C63 103 57 103 56 99
+             M64 98 C65 103 71 103 72 99"
+          fill="none" stroke="#18343b" stroke-width="2.2"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g id="alpaca-wordmark" transform="translate(154 44)"
+     fill="none" stroke="#18343b" stroke-width="9"
+     stroke-linecap="round" stroke-linejoin="round">
+    <use xlink:href="#alpaca-letter-a"/>
+    <path d="M71 6 V55 H108"/>
+    <path d="M130 55 V6 H156 L174 24 V26 L156 44 H130"/>
+    <use xlink:href="#alpaca-letter-a" x="185"/>
+    <path d="M298 14 L290 6 H269 L254 21 V39 L269 55 H290 L298 47"/>
+    <use xlink:href="#alpaca-letter-a" x="312"/>
+  </g>
+</svg>

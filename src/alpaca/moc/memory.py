@@ -1,78 +1,159 @@
+import asyncio
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import cast
 import torch
 from torch import nn
-import asyncio
+from torch.nn import functional as F
+
+
+class _PlasticityController(nn.Module):
+    def __init__(self, hidden_width: int) -> None:
+        super().__init__()
+        output_layer = nn.Linear(hidden_width, 2)
+        self.network = nn.Sequential(nn.Linear(4, hidden_width),nn.Tanh(),output_layer)
+        nn.init.zeros_(output_layer.weight)
+        with torch.no_grad():
+            output_layer.bias.copy_(output_layer.bias.new_tensor([-4.0, 4.0]))
+
+    def forward(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        gates = torch.sigmoid(self.network(features))
+        return gates[..., 0], gates[..., 1]
+
 
 class Memory(nn.Module):
-    """Spatial SNN with recurrent edges formed within a fixed Euclidean radius.
+    """Distributed token memory with a sparse graph and learned local plasticity."""
 
-    Positions are trainable in training mode and frozen in evaluation mode.
-    Each step discovers neighbors from the current positions.
-    """
+    inputs_tokens = True
+    outputs_tokens = True
 
-    input_mask: torch.Tensor
-    voltage: torch.Tensor
-    spikes: torch.Tensor
-
-    def __init__(self, high: float, low: float, dims: int, size: int, device, interval: float,shape: dict[str, int], name: str, *, connection_radius: float | None = None,) -> None:
+    def __init__(self,high: float,low: float,dims: int,size: int,device,interval: float,shape: Mapping[str, int | tuple[int, int]],name: str,*,connection_radius: float | None = None,token_slots: int = 1,embedding_dims: int | None = None,plasticity_rate: float = 0.01,plasticity_hidden: int = 32,weight_clip: float = 1.0,dtype: torch.dtype | None = None) -> None:
         super().__init__()
         if not math.isfinite(low) or not math.isfinite(high) or high <= low:
             raise ValueError("Position bounds must be finite and high must exceed low.")
-        if dims <= 0 or size <= 0:
-            raise ValueError("Spatial dimensions and neuron count must be positive.")
+        if type(dims) is not int or type(size) is not int or dims <= 0 or size <= 0:
+            raise ValueError("Spatial dimensions and neuron count must be positive integers.")
+        if embedding_dims is None:
+            embedding_dims = dims
+        if type(embedding_dims) is not int or type(token_slots) is not int or embedding_dims <= 0 or token_slots <= 0:
+            raise ValueError("Token slots and embedding dimensions must be positive integers.")
         if connection_radius is None:
             connection_radius = 0.3 * (high - low)
         if not math.isfinite(connection_radius) or connection_radius <= 0:
             raise ValueError("Connection radius must be finite and positive.")
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("Interval must be finite and positive.")
-        self.name=name
-        self.positions = nn.Parameter(torch.rand(size, dims, device=device) * (high - low) + low)
-        self.weights = nn.Parameter(0.2 * torch.randn(size, device=device) / math.sqrt(size))
-        self.receive_weights = nn.Parameter(torch.ones(size, device=device))
-        self.register_buffer("input_mask", torch.empty(size, dtype=torch.bool, device=device))
-        self.register_buffer("voltage", tensor=torch.zeros(size, device=device), persistent=False)
-        self.register_buffer("spikes", torch.zeros(size, device=device), persistent=False)
+        if not math.isfinite(plasticity_rate) or plasticity_rate < 0:
+            raise ValueError("Plasticity rate must be finite and non-negative.")
+        if type(plasticity_hidden) is not int or plasticity_hidden <= 0:
+            raise ValueError("Plasticity hidden width must be a positive integer.")
+        if not math.isfinite(weight_clip) or weight_clip <= 0:
+            raise ValueError("Weight clip must be finite and positive.")
+        if dtype is None:
+            dtype = torch.get_default_dtype()
+        assert dtype is not None
+        if not dtype.is_floating_point:
+            raise ValueError("Memory state requires a floating-point dtype.")
 
-        self.tau = 0.020
-        self.threshold = 1.0
+        self.name = name
+        self.interval = interval
         self.connection_radius = connection_radius
-        self.interval=interval
-        self.entry:dict[str,torch.Tensor]={}
+        self.token_slots = token_slots
+        self.embedding_dims = embedding_dims
+        self.plasticity_rate = plasticity_rate
+        self.weight_clip = weight_clip
+        self.plasticity_enabled = True
+        self.entry: dict[str, torch.Tensor] = {}
+        self._running = False
+        self._structure_finalized = False
+        self._graph_initialized = False
+
+        self.positions = nn.Parameter(torch.rand(size, dims, device=device, dtype=dtype) * (high - low) + low)
+        self.initial_neuron_weight = nn.Parameter(0.2 * torch.randn(size, embedding_dims, embedding_dims, device=device, dtype=dtype) / math.sqrt(embedding_dims))
+        self.neuron_bias = nn.Parameter(torch.zeros(size, embedding_dims, device=device, dtype=dtype))
+        self.send_weight = nn.Parameter(torch.ones(size, device=device, dtype=dtype))
+        self.receive_weight = nn.Parameter(torch.ones(size, device=device, dtype=dtype))
+        self.external_write = nn.Parameter(torch.ones(size, device=device, dtype=dtype))
+        self.read_weight = nn.Parameter(torch.full((size,), 1 / size, device=device, dtype=dtype))
+        self.edge_weight_init = nn.Parameter(torch.full((), 0.1, device=device, dtype=dtype))
+        self.activity_norm = nn.LayerNorm(embedding_dims, device=device, dtype=dtype)
+        self.neuron_plasticity = _PlasticityController(plasticity_hidden)
+        self.edge_plasticity = _PlasticityController(plasticity_hidden)
+        self.neuron_plasticity.to(device=device, dtype=dtype)
+        self.edge_plasticity.to(device=device, dtype=dtype)
+
+        self.register_buffer("token_state", torch.zeros(size, token_slots, embedding_dims, device=device, dtype=dtype))
+        self.register_buffer("neuron_weight_state", self.initial_neuron_weight.detach().clone())
+        self.register_buffer("edge_index", torch.empty(2, 0, device=device, dtype=torch.long))
+        self.register_buffer("edge_proximity", torch.empty(0, device=device, dtype=dtype))
+        self.register_buffer("initial_edge_weight", torch.empty(0, device=device, dtype=dtype))
+        self.register_buffer("edge_weight_state", torch.empty(0, device=device, dtype=dtype))
+        self.register_buffer("context", torch.zeros(token_slots, embedding_dims, device=device, dtype=dtype), persistent=False)
+
+        self.token_encoders = nn.ModuleDict()
+        self.token_decoders = nn.ModuleDict()
+        self.shape: dict[str, int] = {}
+        self.token_shapes: dict[str, tuple[int, int]] = {}
+        self.y: dict[str, torch.Tensor] = {}
         self.set_ports(shape)
 
-    def set_ports(self, shape: dict[str, int]) -> None:
-        """Allocate paired input and output slices while MoC is stopped."""
-        if any(not isinstance(key, str) or type(width) is not int or width <= 0 for key, width in shape.items()):
-            raise ValueError("shape must map cognition names to positive integer widths.")
-        size = self.voltage.numel()
-        port_size = sum(shape.values())
-        if 2 * port_size > size:
-            raise ValueError(f"Separate input and output groups require at least {2 * port_size} neurons.")
+    @property
+    def structure_finalized(self) -> bool:
+        return self._structure_finalized
 
-        self.shape = shape.copy()
-        self.input_slices: dict[str, slice] = {}
-        self.output_slices: dict[str, slice] = {}
-        input_offset, output_offset = 0, size - port_size
-        for key, width in self.shape.items():
-            self.input_slices[key] = slice(input_offset, input_offset + width)
-            self.output_slices[key] = slice(output_offset, output_offset + width)
-            input_offset += width
-            output_offset += width
-        self.input_mask = torch.arange(size, device=self.voltage.device) < port_size
-        self.y = {key: self.voltage.new_zeros(width) for key, width in self.shape.items()}
+    def token_shape(self, name: str) -> tuple[int, int]:
+        return self.token_shapes[name]
+
+    def set_ports(self, shape: Mapping[str, int | tuple[int, int]]) -> None:
+        """Configure source encoders and destination decoders while MoC is stopped."""
+        if self._running:
+            raise RuntimeError("Stop Memory before changing its token interfaces.")
+        token_shapes: dict[str, tuple[int, int]] = {}
+        for key, layout in shape.items():
+            if not isinstance(key, str) or not key or "." in key:
+                raise ValueError("Port names must be non-empty strings without dots.")
+            if type(layout) is int:
+                if layout <= 0:
+                    raise ValueError("Port widths must be positive integers.")
+                token_shape = (1, layout)
+            elif isinstance(layout, tuple) and len(layout) == 2:
+                if any(type(value) is not int or value <= 0 for value in layout):
+                    raise ValueError("Token shapes must contain positive integers.")
+                token_shape = layout
+            else:
+                raise ValueError("shape must map cognition names to widths or (token slots, token width).")
+            token_shapes[key] = token_shape
+        if token_shapes == self.token_shapes:
+            return
+
+        encoders = nn.ModuleDict()
+        decoders = nn.ModuleDict()
+        output_width = self.token_slots * self.embedding_dims
+        for key, token_shape in token_shapes.items():
+            width = token_shape[0] * token_shape[1]
+            if key in self.token_shapes and self.token_shapes[key] == token_shape:
+                encoders[key] = self.token_encoders[key]
+                decoders[key] = self.token_decoders[key]
+            else:
+                encoders[key] = nn.Linear(width, output_width, device=self.positions.device, dtype=self.positions.dtype)
+                decoders[key] = nn.Linear(output_width, width, device=self.positions.device, dtype=self.positions.dtype)
+        self.token_encoders = encoders
+        self.token_decoders = decoders
+        self.token_shapes = token_shapes
+        self.shape = {key: token_shape[0] * token_shape[1] for key, token_shape in token_shapes.items()}
+        self.y = {key: self.positions.new_zeros(token_shape) for key, token_shape in token_shapes.items()}
 
     def train(self, mode: bool = True):
+        if self.training != mode and not self._structure_finalized:
+            self._graph_initialized = False
         super().train(mode)
-        self.positions.requires_grad_(mode)
+        self.positions.requires_grad_(mode and not self._structure_finalized)
         if not mode:
             self.positions.grad = None
         return self
 
     @torch.no_grad()
     def _neighbor_pairs(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sweep the widest axis, then test candidate pairs in bounded batches."""
         extent = positions.amax(dim=0) - positions.amin(dim=0)
         axis = int(extent.argmax().item())
         coordinates, order = positions[:, axis].sort()
@@ -99,60 +180,219 @@ class Memory(nn.Module):
             return order[:0], order[:0]
         return torch.cat(sources), torch.cat(targets)
 
-    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs,) -> None:
-        # Approximate legacy per-edge weights by averaging each neuron's outgoing edges.
-        weights = state_dict.get(prefix + "weights")
-        positions = state_dict.get(prefix + "positions")
-        size = self.positions.size(0)
-        if (weights is not None and weights.shape == (size, size)and positions is not None and positions.shape == self.positions.shape):
-            source, target = self._neighbor_pairs(positions)
-            first = torch.cat((source, target)).to(weights.device)
-            second = torch.cat((target, source)).to(weights.device)
-            outgoing = weights[second, first]
-            sums = weights.new_zeros(size).index_add_(0, first, outgoing)
-            counts = weights.new_zeros(size).index_add_(0, first, torch.ones_like(outgoing)).clamp_min(1)
-            state_dict[prefix + "weights"] = sums / counts
-            state_dict[prefix + "receive_weights"] = weights.new_ones(size)
-            state_dict.pop(prefix + "mask", None)
-        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+    @torch.no_grad()
+    def _directed_edges(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        first, second = self._neighbor_pairs(positions)
+        source = torch.cat((first, second))
+        target = torch.cat((second, first))
+        if source.numel() == 0:
+            return source, target
+        order = (source * self.positions.size(0) + target).argsort()
+        return source[order], target[order]
 
-    def step(self, inputs: torch.Tensor, dt: float = 0.001) -> None:
-        source, target = self._neighbor_pairs(self.positions)
-        delta = (self.positions[source] - self.positions[target]) / self.connection_radius
-        proximity = torch.exp(-0.5 * delta.square().sum(dim=-1))
-        outgoing = self.spikes * self.weights
-        recurrent = torch.zeros_like(self.voltage)
-        recurrent.index_add_(0, target, proximity * outgoing[source])
-        recurrent.index_add_(0, source, proximity * outgoing[target])
-        recurrent = recurrent * self.receive_weights
+    def _install_graph(self, source: torch.Tensor, target: torch.Tensor, positions: torch.Tensor) -> None:
+        previous_index = self.edge_index
+        previous_state = self.edge_weight_state
+        initial = self.edge_weight_init.expand(source.numel()).contiguous()
+        if previous_index.size(1) and previous_state.numel() == previous_index.size(1):
+            previous_keys = previous_index[0] * self.positions.size(0) + previous_index[1]
+            keys = source * self.positions.size(0) + target
+            locations = torch.searchsorted(previous_keys, keys)
+            in_bounds = locations < previous_keys.numel()
+            safe_locations = locations.clamp(max=previous_keys.numel() - 1)
+            matched = in_bounds & (previous_keys[safe_locations] == keys)
+            state = torch.where(matched, previous_state[safe_locations], initial)
+        else:
+            state = initial.clone()
 
-        decay = math.exp(-dt / self.tau)
-        voltage = decay * self.voltage + (1 - decay) * (inputs * self.input_mask + recurrent)
+        delta = (positions[source] - positions[target]) / self.connection_radius
+        self.edge_index = torch.stack((source, target))
+        self.edge_proximity = torch.exp(-0.5 * delta.square().sum(dim=-1))
+        self.initial_edge_weight = initial
+        self.edge_weight_state = state
+        self._graph_initialized = True
 
-        excess = voltage - self.threshold
-        hard_spikes = (excess >= 0).to(voltage.dtype)
-        soft_spikes = torch.sigmoid(5 * excess)
-        self.spikes = hard_spikes + (soft_spikes - soft_spikes.detach())
-        self.voltage = voltage - self.threshold * self.spikes.detach()
-        fired_voltage = voltage * self.spikes
-        self.y = {key:fired_voltage[indices] for key, indices in self.output_slices.items()}
+    def _prepare_graph(self) -> None:
+        if (self.training and not self._structure_finalized) or not self._graph_initialized:
+            source, target = self._directed_edges(self.positions)
+            self._install_graph(source, target, self.positions)
 
-    def _fuse(self,X:dict[str,torch.Tensor])->torch.Tensor:
-        fused = torch.zeros_like(self.voltage)
-        for key, indices in self.input_slices.items():
-            if key not in X:
+    def finalize_structure(self) -> None:
+        """Freeze positions and compile stable directed edges for deployment."""
+        if self._running:
+            raise RuntimeError("Stop Memory before finalizing its structure.")
+        self.eval()
+        source, target = self._directed_edges(self.positions)
+        self._install_graph(source, target, self.positions)
+        self.edge_proximity = self.edge_proximity.detach().clone()
+        self.initial_edge_weight = self.initial_edge_weight.detach().clone()
+        self.edge_weight_state = self.edge_weight_state.detach().clone()
+        self.neuron_weight_state = self.neuron_weight_state.detach().clone()
+        self.token_state = self.token_state.detach().clone()
+        self._structure_finalized = True
+        self.positions.requires_grad_(False)
+        self.positions.grad = None
+
+    def _fuse(self, inputs: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        unknown = set(inputs).difference(self.token_shapes)
+        if unknown:
+            raise ValueError(f"Unknown memory input sources: {sorted(unknown)}")
+        fused = self.positions.new_zeros(self.token_slots, self.embedding_dims)
+        for key, encoder in self.token_encoders.items():
+            if key not in inputs:
                 continue
-            data = X[key]
-            fused[indices] = data
+            data = inputs[key]
+            if not isinstance(data, torch.Tensor):
+                raise TypeError(f"Input {key!r} must be a tensor.")
+            token_shape = self.token_shapes[key]
+            width = token_shape[0] * token_shape[1]
+            if data.shape == (width,):
+                data = data.reshape(token_shape)
+            elif data.shape != token_shape:
+                raise ValueError(f"Input {key!r} must have shape {token_shape} or flat width {width}.")
+            data = data.to(device=self.positions.device, dtype=self.positions.dtype)
+            fused = fused + encoder(data.reshape(-1)).reshape(self.token_slots, self.embedding_dims)
         return fused
 
+    def _common_tokens(self, inputs: torch.Tensor) -> torch.Tensor:
+        width = self.token_slots * self.embedding_dims
+        if inputs.shape == (width,):
+            inputs = inputs.reshape(self.token_slots, self.embedding_dims)
+        elif inputs.shape != (self.token_slots, self.embedding_dims):
+            raise ValueError(f"Encoded memory input must have shape {(self.token_slots, self.embedding_dims)} or flat width {width}.")
+        return inputs.to(device=self.positions.device, dtype=self.positions.dtype)
+
+    def _modulation(self, value: float | torch.Tensor, count: int) -> torch.Tensor:
+        if isinstance(value, torch.Tensor):
+            tensor = cast(torch.Tensor, value)
+            tensor = tensor.to(device=self.positions.device, dtype=self.positions.dtype)
+            if tensor.numel() == 1:
+                return tensor.reshape(()).expand(count)
+            if tensor.shape != (count,):
+                raise ValueError(f"Modulation must be scalar or have shape {(count,)}.")
+            return tensor
+        if not math.isfinite(value):
+            raise ValueError("Modulation must be finite.")
+        return self.positions.new_full((count,), value)
+
+    def _update_neuron_weights(self,local: torch.Tensor,message: torch.Tensor,modulation: float | torch.Tensor) -> torch.Tensor:
+        features = torch.stack((local.mean(dim=(-2, -1)),message.mean(dim=(-2, -1)),(local - message).abs().mean(dim=(-2, -1)),self._modulation(modulation, local.size(0))),dim=-1)
+        write, retain = self.neuron_plasticity(features)
+        correlation = torch.einsum("nsd,nse->nde", local, message) / self.token_slots
+        norm = correlation.square().sum(dim=(-2, -1), keepdim=True).sqrt()
+        correlation = correlation / norm.clamp_min(torch.finfo(correlation.dtype).eps)
+        write = write[:, None, None]
+        retain = retain[:, None, None]
+        updated = (retain * self.neuron_weight_state+ (1 - retain) * self.initial_neuron_weight+ self.plasticity_rate * write * correlation)
+        return updated.clamp(-self.weight_clip, self.weight_clip)
+
+    def _update_edge_weights(self,message: torch.Tensor,activity: torch.Tensor,modulation: float | torch.Tensor) -> torch.Tensor:
+        source, target = self.edge_index
+        if source.numel() == 0:
+            return self.edge_weight_state
+        pre = message[source].flatten(start_dim=-2)
+        post = activity[target].flatten(start_dim=-2)
+        features = torch.stack((pre.mean(dim=-1),post.mean(dim=-1),(pre - post).abs().mean(dim=-1),self._modulation(modulation, source.numel())),dim=-1,)
+        write, retain = self.edge_plasticity(features)
+        numerator = (pre * post).sum(dim=-1)
+        denominator = pre.norm(dim=-1) * post.norm(dim=-1)
+        correlation = numerator / denominator.clamp_min(torch.finfo(pre.dtype).eps)
+        updated = (retain * self.edge_weight_state+ (1 - retain) * self.initial_edge_weight+ self.plasticity_rate * write * correlation)
+        return updated.clamp(-self.weight_clip, self.weight_clip)
+
+    def step(self,inputs: Mapping[str, torch.Tensor] | torch.Tensor,dt: float = 0.001,*,modulation: float | torch.Tensor = 0.0) -> dict[str, torch.Tensor]:
+        """Advance one discrete memory step and return destination token tensors."""
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be finite and positive.")
+        external = self._fuse(inputs) if isinstance(inputs, Mapping) else self._common_tokens(inputs)
+        self._prepare_graph()
+
+        local = self.token_state + self.external_write[:, None, None] * external[None, :, :]
+        message = F.gelu(torch.einsum("nsd,nde->nse", local, self.neuron_weight_state)+ self.neuron_bias[:, None, :])
+        source, target = self.edge_index
+        strength = (self.edge_proximity* self.send_weight[source]* self.receive_weight[target]* self.edge_weight_state)
+        recurrent = torch.zeros_like(local)
+        recurrent.index_add_(0, target, strength[:, None, None] * message[source])
+        activity = self.activity_norm(local + recurrent)
+
+        if self.plasticity_enabled:
+            neuron_weight_state = self._update_neuron_weights(local, message, modulation)
+            if self._structure_finalized:
+                edge_weight_state = self._update_edge_weights(message, activity, modulation)
+            else:
+                edge_weight_state = self.edge_weight_state
+        else:
+            neuron_weight_state = self.neuron_weight_state
+            edge_weight_state = self.edge_weight_state
+
+        readout = (self.read_weight[:, None, None] * activity).sum(dim=0)
+        outputs = { key: decoder(readout.reshape(-1)).reshape(self.token_shapes[key]) for key, decoder in self.token_decoders.items()}
+        self.token_state = activity
+        self.neuron_weight_state = neuron_weight_state
+        self.edge_weight_state = edge_weight_state
+        self.context = readout
+        self.y = outputs
+        return outputs
+
+    def forward(self,inputs: Mapping[str, torch.Tensor] | torch.Tensor,dt: float = 0.001,*,modulation: float | torch.Tensor = 0.0,) -> dict[str, torch.Tensor]:
+        return self.step(inputs, dt, modulation=modulation)
+
+    @torch.no_grad()
+    def detach_state(self) -> None:
+        """Stop gradient propagation through state while preserving its values."""
+        self.token_state = self.token_state.detach()
+        self.neuron_weight_state = self.neuron_weight_state.detach()
+        self.edge_weight_state = self.edge_weight_state.detach()
+        self.context = self.context.detach()
+        self.y = {key: value.detach() for key, value in self.y.items()}
+
+    @torch.no_grad()
+    def reset_activity(self) -> None:
+        """Clear short-term activity while retaining acquired connection weights."""
+        self.token_state = torch.zeros_like(self.token_state)
+        self.context = torch.zeros_like(self.context)
+        self.y = {key: torch.zeros_like(value) for key, value in self.y.items()}
+
+    @torch.no_grad()
+    def reset_all(self) -> None:
+        """Clear activity and restore initial neuron and edge weights."""
+        self.reset_activity()
+        self.neuron_weight_state = self.initial_neuron_weight.detach().clone()
+        self.edge_weight_state = self.initial_edge_weight.detach().clone()
+
+    def get_extra_state(self) -> dict[str, bool]:
+        return {
+            "structure_finalized": self._structure_finalized,
+            "graph_initialized": self._graph_initialized,
+        }
+
+    def set_extra_state(self, state) -> None:
+        self._structure_finalized = bool(state["structure_finalized"])
+        self._graph_initialized = bool(state["graph_initialized"])
+        self.positions.requires_grad_(self.training and not self._structure_finalized)
+
+    def _load_from_state_dict(self,state_dict,prefix,local_metadata,strict,missing_keys,unexpected_keys,error_msgs) -> None:
+        for name in ("edge_index", "edge_proximity", "initial_edge_weight", "edge_weight_state"):
+            key = prefix + name
+            value = state_dict.get(key)
+            current = getattr(self, name)
+            if value is not None and value.shape != current.shape:
+                setattr(self, name, torch.empty_like(value, device=self.positions.device))
+        super()._load_from_state_dict(state_dict,prefix,local_metadata,strict,missing_keys,unexpected_keys,error_msgs)
+
     async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], None] | None = None):
-        while not stopflag.is_set():
-            X=self.entry.copy()
-            await asyncio.to_thread(self.step, self._fuse(X))
-            if on_step is not None:
-                on_step(self.name)
-            try:
-                await asyncio.wait_for(stopflag.wait(), timeout=self.interval)
-            except TimeoutError:
-                pass
+        if self._running:
+            raise RuntimeError("Memory is already running.")
+        self._running = True
+        try:
+            while not stopflag.is_set():
+                inputs = self.entry.copy()
+                await asyncio.to_thread(self.step, inputs)
+                if on_step is not None:
+                    on_step(self.name)
+                try:
+                    await asyncio.wait_for(stopflag.wait(), timeout=self.interval)
+                except TimeoutError:
+                    pass
+        finally:
+            self._running = False

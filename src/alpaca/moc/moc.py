@@ -22,17 +22,12 @@ class MoC():
         tokens, dims = self._fc_token_shape
         if tokens <= 0 or dims <= 0:
             raise ValueError("Fully connected gates require positive tokens and embedding_dims.")
-        width = tokens * dims
         cognition_names = sorted(name for name, cog in self._models.items() if isinstance(cog, Cognition))
-        memory_ports = dict.fromkeys(cognition_names, width)
-        required_neurons = 2 * len(cognition_names) * width
-        for cog in self._models.values():
-            if isinstance(cog, Memory) and cog.voltage.numel() < required_neurons:
-                raise ValueError(f"Fully connected memory {cog.name!r} requires at least {required_neurons} neurons.")
+        memory_ports = dict.fromkeys(cognition_names, self._fc_token_shape)
 
         for name, cog in self._models.items():
             if isinstance(cog, Memory):
-                if cog.shape != memory_ports:
+                if cog.token_shapes != memory_ports:
                     cog.set_ports(memory_ports)
                 continue
             destinations = set(self._models) - {name}
@@ -87,8 +82,10 @@ class MoC():
                     for source, width in sorted(layout.items()):
                         sender = self._models[source]
                         input_shape = (width,)
-                        if isinstance(cog, Cognition) and cog.inputs_tokens:
-                            if isinstance(sender, Cognition):
+                        if isinstance(cog, Memory):
+                            input_shape = cog.token_shape(source)
+                        elif isinstance(cog, Cognition) and cog.inputs_tokens:
+                            if isinstance(sender, (Cognition, Memory)):
                                 input_shape = sender.token_shape(name)
                             elif source in cog.shape:
                                 input_shape = cog.token_shape(source)
@@ -110,7 +107,7 @@ class MoC():
             self._running=False
 
     def _refresh_entries(self, source: str) -> None:
-        """Publish one component's gate outputs and hidden state on the event loop."""
+        """Publish one component's token outputs and context on the event loop."""
         sender = self._models[source]
         outputs = sender.y
         updates: dict[str, torch.Tensor] = {}
@@ -120,21 +117,21 @@ class MoC():
                     continue
                 value = outputs[target]
                 receiver = self._models[target]
-                output_shape = sender.token_shape(target) if isinstance(sender, Cognition) else (width,)
+                output_shape = sender.token_shape(target) if isinstance(sender, (Cognition, Memory)) else (width,)
                 if value.shape[-len(output_shape):] != output_shape:
                     raise ValueError(f"Invalid output shape for {source!r} -> {target!r}.")
                 reference = receiver.entry[source]
-                if isinstance(receiver, Cognition) and receiver.inputs_tokens:
-                    if isinstance(sender, Memory):
-                        value = value.unflatten(-1, reference.shape[-2:])
-                elif isinstance(sender, Cognition):
+                if isinstance(receiver, Memory) or (isinstance(receiver, Cognition) and receiver.inputs_tokens):
+                    if value.shape[-2:] != reference.shape[-2:]:
+                        value = value.reshape(*value.shape[:-2], *reference.shape[-2:])
+                elif len(output_shape) == 2:
                     value = value.flatten(start_dim=-2)
                 updates[target] = value.to(reference)
         for target, value in updates.items():
             self._models[target].entry[source] = value
 
         hidden_key = "HIDDEN_" + source
-        hidden = sender.hidden if isinstance(sender, Cognition) else sender.voltage
+        hidden = sender.hidden if isinstance(sender, Cognition) else sender.context.flatten()
         for cog in self._models.values():
             if isinstance(cog, Cognition):
                 cog.entry[hidden_key] = hidden
