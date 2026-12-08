@@ -35,6 +35,7 @@ class Cognition(nn.Module):
     hidden: torch.Tensor
     inputs_tokens = True
     outputs_tokens = True
+    fixed_publication_rate = False
 
     def __init__(self, model: nn.Module, name: str, interval: float, hidden_shape: int = 1, shape: dict[str, int] | None = None, *, gates: Mapping[str, int | tuple[int, int]] | None = None):
         super().__init__()
@@ -117,17 +118,33 @@ class Cognition(nn.Module):
         return self._gate_outputs(y[0], X)
 
     async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False):
+        clock = asyncio.get_running_loop()
+        deadline = clock.time() + self.interval if self.fixed_publication_rate else 0.0
         while not stopflag.is_set():
             X=self.entry.copy()
-            self.y = await _worker_step(self, X, inference)
+            result = await _worker_step(self, X, inference)
+            if self.fixed_publication_rate:
+                # Publish on the next clock boundary, even if sampling overran a period.
+                now = clock.time()
+                if now > deadline:
+                    deadline += math.ceil((now - deadline) / self.interval) * self.interval
+                try:
+                    await asyncio.wait_for(stopflag.wait(), timeout=deadline - now)
+                    self.y = result
+                    return
+                except TimeoutError:
+                    pass
+                deadline += self.interval
+            self.y = result
             if on_step is not None:
                 publication = on_step(self.name)
                 if isawaitable(publication):
                     await publication
-            try:
-                await asyncio.wait_for(stopflag.wait(), timeout=self.interval)
-            except TimeoutError:
-                pass
+            if not self.fixed_publication_rate:
+                try:
+                    await asyncio.wait_for(stopflag.wait(), timeout=self.interval)
+                except TimeoutError:
+                    pass
 
 def linstack(layers: Sequence[tuple[int, int, float]],expected_width: int,activation: Callable[[], nn.Module]) -> tuple[list[nn.Module], int]:
     """Creates a stack of nn.Linear."""
@@ -289,6 +306,78 @@ class ViTCognition(Cog1D):
             features = torch.cat([features, *(regular[source] for source in self.input_names)], dim=-1)
         tokens, self.hidden = self._unfuse(self.fc1(features))
         return self._gate_outputs(tokens, inputs)
+
+
+class DiffusionCognition(Cog1D):
+    """Denoise a spatial latent once per publication period and read it with a patch ViT.
+
+    Incoming layouts are (slots, width), or a width for one slot. Messages can
+    have a leading batch dimension. The pooled patch readout is the recurrent
+    hidden state. A learned projection maps it back to a latent prior next tick.
+    """
+
+    inputs_tokens = True
+    fixed_publication_rate = True
+
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]],
+                 outgoing: Mapping[str, int | tuple[int, int]], hidden_size: int = 64, *,
+                 latent_shape: tuple[int, int, int] = (4, 8, 8), patch_size: int = 2, heads: int = 4,
+                 denoising_steps: int = 4, noise_scale: float = 1.0):
+        if not math.isfinite(interval) or interval <= 0 or not math.isfinite(noise_scale) or noise_scale <= 0:
+            raise ValueError("interval and noise_scale must be finite and positive.")
+        if len(latent_shape) != 3 or any(type(n) is not int or n <= 0 for n in (*latent_shape, hidden_size, patch_size, heads, denoising_steps)):
+            raise ValueError("Latent dimensions, hidden size, patch size, heads and denoising steps must be positive integers.")
+        channels, height, width = latent_shape
+        if height % patch_size or width % patch_size or hidden_size % heads:
+            raise ValueError("Patches must tile the latent grid and heads must divide hidden_size.")
+        layouts = {source: (1, layout) if type(layout) is int else layout for source, layout in sorted(incoming.items())}
+        if not layouts or any(source.startswith("HIDDEN_") or not isinstance(shape, tuple) or len(shape) != 2 or
+                              any(type(n) is not int or n <= 0 for n in shape) for source, shape in layouts.items()):
+            raise ValueError("Declare at least one ordinary input with a positive width or (slots, width).")
+
+        vit = nn.TransformerEncoderLayer(hidden_size, heads, 4 * hidden_size, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
+        super().__init__(vit, name, interval, hidden_shape=hidden_size, gates=outgoing)
+        self.input_shapes = layouts
+        self.latent_shape = latent_shape
+        self.noise_scale = noise_scale
+        self.denoising_steps = denoising_steps
+        self.condition = nn.Linear(sum(prod(shape) for shape in layouts.values()), prod(latent_shape))
+        self.prior = nn.Linear(hidden_size, prod(latent_shape))
+        self.denoiser = nn.Sequential(nn.Conv2d(2 * channels + 1, hidden_size, 3, padding=1), nn.SiLU(),
+                                      nn.Conv2d(hidden_size, channels, 3, padding=1))
+        self.patches = nn.Conv2d(channels, hidden_size, patch_size, stride=patch_size)
+        patch_count = (height // patch_size) * (width // patch_size)
+        self.patch_positions = nn.Parameter(torch.randn(patch_count, hidden_size) * 0.02)
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        features = []
+        for source, shape in self.input_shapes.items():
+            tokens = inputs[source]
+            if tokens.ndim == 1 and shape == (1, tokens.size(0)):
+                tokens = tokens.unsqueeze(0)
+            if tokens.ndim not in (2, 3) or tokens.shape[-2:] != shape:
+                raise ValueError(f"Input {source!r} must have token shape {shape}, optionally batched.")
+            features.append(tokens.flatten(-2))
+
+        batch = torch.broadcast_shapes(self.hidden.shape[:-1], *(v.shape[:-1] for v in features))
+        message = torch.cat([v.expand(*batch, -1) for v in features], dim=-1)
+        condition = self.condition(message).reshape(-1, *self.latent_shape)
+        prior = self.prior(self.hidden.expand(*batch, -1)).reshape_as(condition)
+        latent = prior + self.noise_scale * torch.randn_like(prior)
+        # Additive Gaussian diffusion: estimate epsilon at sigma and transport
+        # the sample to sigma - delta using the same conditioning snapshot.
+        delta = self.noise_scale / self.denoising_steps
+        for step in range(self.denoising_steps, 0, -1):
+            sigma = torch.full_like(latent[:, :1], step * delta)
+            epsilon = self.denoiser(torch.cat([latent, condition, sigma], dim=1))
+            latent = latent - delta * epsilon
+
+        patches = self.patches(latent).flatten(2).transpose(1, 2)
+        readout = self.model(patches + self.patch_positions).mean(dim=1).reshape(*batch, -1)
+        candidates, hidden = self._unfuse(readout)
+        outputs = self._gate_outputs(candidates, inputs)
+        self.hidden = hidden
+        return outputs
 
 
 class TextEncoder(Cog1D):
