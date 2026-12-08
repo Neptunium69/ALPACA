@@ -3,7 +3,7 @@ from .cognition import Cognition
 from .memory import Memory
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from .channels import InputChannel, OutputChannel
+from .channels import InputChannel, OutputChannel, OutputValue
 
 class MoC():
     def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,fc:bool=False, *, inputs: Sequence[InputChannel] = (), outputs: Sequence[OutputChannel] = ()) -> None:
@@ -35,7 +35,8 @@ class MoC():
                     raise ValueError(f"Unknown channel component {ch.component!r}.")
                 component = self._models[ch.component]
                 if isinstance(ch, OutputChannel) and ch.name not in component.shape:
-                    raise ValueError(f"Missing output port {ch.component}.{ch.name}.")
+                    if not isinstance(component, Cognition) or ch.name not in component.readout_ports:
+                        raise ValueError(f"Missing output port {ch.component}.{ch.name}.")
                 if isinstance(ch, InputChannel) and isinstance(component, Memory):
                     if component.token_shapes.get(ch.name) != ch.shape:
                         raise ValueError(f"Input {ch.name!r} must match the declared memory port.")
@@ -93,7 +94,7 @@ class MoC():
             self._models.pop(cog)
         self.initflag=False
     async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,
-                  on_output: Callable[[OutputChannel, torch.Tensor], Awaitable[None]] | None = None, inference: bool = False):
+                  on_output: Callable[[OutputChannel, OutputValue], Awaitable[None]] | None = None, inference: bool = False):
         """Run the graph and its external input readers until stopped."""
 
         if self._running:
@@ -155,7 +156,7 @@ class MoC():
                     entries[ch.component][ch.name] = reference.new_zeros(ch.shape)
                 for ch in self.output_channels:
                     sender = self._models[ch.component]
-                    if isinstance(sender, Cognition):
+                    if isinstance(sender, Cognition) and ch.name in sender.shape:
                         # External consumers have no recurrent hidden state to condition a gate.
                         entries[ch.component]["HIDDEN_" + ch.name] = sender.hidden.new_empty(0)
                 for name,cog in self._models.items():
@@ -181,8 +182,11 @@ class MoC():
                 worker = asyncio.current_task()
                 channel_tasks.add(worker)
                 try:
+                    sender = self._models[source]
                     for ch in by_sender[source]:
-                        await on_output(ch, self._models[source].y[ch.name])
+                        value = sender.external_output(ch.name) if isinstance(sender, Cognition) else sender.y[ch.name]
+                        if value is not None:
+                            await on_output(ch, value)
                 finally:
                     channel_tasks.discard(worker)
 

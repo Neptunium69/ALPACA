@@ -36,6 +36,7 @@ class Cognition(nn.Module):
     inputs_tokens = True
     outputs_tokens = True
     fixed_publication_rate = False
+    readout_ports: tuple[str, ...] = ()
 
     def __init__(self, model: nn.Module, name: str, interval: float, hidden_shape: int = 1, shape: dict[str, int] | None = None, *, gates: Mapping[str, int | tuple[int, int]] | None = None):
         super().__init__()
@@ -59,6 +60,8 @@ class Cognition(nn.Module):
         for target, layout in gates.items():
             if target.startswith("HIDDEN_"):
                 raise ValueError("HIDDEN_ prefix is reserved. Cognition names and gate names must not start with HIDDEN_.")
+            if target in self.readout_ports:
+                raise ValueError(f"{target!r} is reserved for an external readout.")
             if target in self._gates:
                 raise ValueError(f"Gate {target!r} already exists.")
             if type(layout) is not int and (not isinstance(layout, tuple) or len(layout) != 2):
@@ -79,6 +82,10 @@ class Cognition(nn.Module):
         self._gates.update(additions)
         self._token_heads.update(token_heads)
         self.shape.update(widths)
+
+    def external_output(self, target: str):
+        """Get the published value for an external consumer. None means a silent tick."""
+        return self.y[target]
 
     def token_shape(self, target: str) -> tuple[int, int]:
         return cast(Gate, self._gates[target]).token_shape
@@ -308,6 +315,23 @@ class ViTCognition(Cog1D):
         return self._gate_outputs(tokens, inputs)
 
 
+def _token_layouts(incoming):
+    layouts = {source: (1, layout) if type(layout) is int else layout for source, layout in sorted(incoming.items())}
+    if not layouts or any(source.startswith("HIDDEN_") or not isinstance(shape, tuple) or len(shape) != 2 or
+                          any(type(n) is not int or n <= 0 for n in shape) for source, shape in layouts.items()):
+        raise ValueError("Declare at least one ordinary input with a positive width or (slots, width).")
+    return layouts
+
+
+def _input_tokens(inputs, source, shape):
+    tokens = inputs[source]
+    if tokens.ndim == 1 and shape == (1, tokens.size(0)):
+        tokens = tokens.unsqueeze(0)
+    if tokens.ndim not in (2, 3) or tokens.shape[-2:] != shape:
+        raise ValueError(f"Input {source!r} must have token shape {shape}, optionally batched.")
+    return tokens
+
+
 class DiffusionCognition(Cog1D):
     """Denoise a spatial latent once per publication period and read it with a patch ViT.
 
@@ -319,10 +343,7 @@ class DiffusionCognition(Cog1D):
     inputs_tokens = True
     fixed_publication_rate = True
 
-    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]],
-                 outgoing: Mapping[str, int | tuple[int, int]], hidden_size: int = 64, *,
-                 latent_shape: tuple[int, int, int] = (4, 8, 8), patch_size: int = 2, heads: int = 4,
-                 denoising_steps: int = 4, noise_scale: float = 1.0):
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]], hidden_size: int = 64, *, latent_shape: tuple[int, int, int] = (4, 8, 8), patch_size: int = 2, heads: int = 4, denoising_steps: int = 4, noise_scale: float = 1.0):
         if not math.isfinite(interval) or interval <= 0 or not math.isfinite(noise_scale) or noise_scale <= 0:
             raise ValueError("interval and noise_scale must be finite and positive.")
         if len(latent_shape) != 3 or any(type(n) is not int or n <= 0 for n in (*latent_shape, hidden_size, patch_size, heads, denoising_steps)):
@@ -330,10 +351,7 @@ class DiffusionCognition(Cog1D):
         channels, height, width = latent_shape
         if height % patch_size or width % patch_size or hidden_size % heads:
             raise ValueError("Patches must tile the latent grid and heads must divide hidden_size.")
-        layouts = {source: (1, layout) if type(layout) is int else layout for source, layout in sorted(incoming.items())}
-        if not layouts or any(source.startswith("HIDDEN_") or not isinstance(shape, tuple) or len(shape) != 2 or
-                              any(type(n) is not int or n <= 0 for n in shape) for source, shape in layouts.items()):
-            raise ValueError("Declare at least one ordinary input with a positive width or (slots, width).")
+        layouts = _token_layouts(incoming)
 
         vit = nn.TransformerEncoderLayer(hidden_size, heads, 4 * hidden_size, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
         super().__init__(vit, name, interval, hidden_shape=hidden_size, gates=outgoing)
@@ -352,11 +370,7 @@ class DiffusionCognition(Cog1D):
     def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         features = []
         for source, shape in self.input_shapes.items():
-            tokens = inputs[source]
-            if tokens.ndim == 1 and shape == (1, tokens.size(0)):
-                tokens = tokens.unsqueeze(0)
-            if tokens.ndim not in (2, 3) or tokens.shape[-2:] != shape:
-                raise ValueError(f"Input {source!r} must have token shape {shape}, optionally batched.")
+            tokens = _input_tokens(inputs, source, shape)
             features.append(tokens.flatten(-2))
 
         batch = torch.broadcast_shapes(self.hidden.shape[:-1], *(v.shape[:-1] for v in features))
@@ -378,7 +392,6 @@ class DiffusionCognition(Cog1D):
         outputs = self._gate_outputs(candidates, inputs)
         self.hidden = hidden
         return outputs
-
 
 class TextEncoder(Cog1D):
     """Read one queued token per MoC tick and publish the recurrent state through gates.
@@ -426,3 +439,56 @@ class TextEncoder(Cog1D):
         if token != self.idle_id:
             self._pending.popleft()
         return outputs
+
+
+class TextDecoder(Cog1D):
+    inputs_tokens = True
+
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]] | None = None, *, vocabulary: Sequence[str], token_width: int = 64, heads: int = 4, hidden_size: int = 64, text_port: str = "text"):
+        if any(type(n) is not int or n <= 0 for n in (token_width, heads, hidden_size)) or token_width % heads:
+            raise ValueError("Widths and heads must be positive integers, and heads must divide token_width.")
+        if not isinstance(text_port, str) or not text_port or text_port.startswith("HIDDEN_"):
+            raise ValueError("text_port must be a nonempty, ordinary output name.")
+        if isinstance(vocabulary, str) or not vocabulary or any(not isinstance(piece, str) or not piece for piece in vocabulary):
+            raise ValueError("Supply a sequence of nonempty text pieces. The decoder adds its own empty class.")
+        if len(set(vocabulary)) != len(vocabulary):
+            raise ValueError("Vocabulary pieces must be unique.")
+
+        layouts = _token_layouts(incoming)
+        self.readout_ports = (text_port,)
+        attention = nn.MultiheadAttention(token_width, heads, batch_first=True)
+        super().__init__(attention, name, interval, hidden_shape=hidden_size, gates=outgoing)
+        self.input_shapes = layouts
+        self.vocabulary = tuple(vocabulary)
+        self.empty_id = len(self.vocabulary)
+        self.text_port = text_port
+        self.projections = nn.ModuleList(nn.Sequential(nn.Linear(width, token_width), nn.GELU(), nn.Linear(token_width, token_width)) for _, width in layouts.values())
+        slots = sum(count for count, _ in layouts.values())
+        self.readout = nn.Sequential(nn.Linear(slots * token_width, hidden_size), nn.GELU())
+        self.classifier = nn.Linear(hidden_size, self.empty_id + 1)
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        projected = [ffn(_input_tokens(inputs, source, shape)) for (source, shape), ffn in zip(self.input_shapes.items(), self.projections)]
+        batch = torch.broadcast_shapes(*(tokens.shape[:-2] for tokens in projected))
+        tokens = torch.cat([t.expand(*batch, -1, -1) for t in projected], dim=-2)
+        attended, _ = self.model(tokens, tokens, tokens, need_weights=False)
+        hidden = self.readout(attended.flatten(-2))
+        candidates, hidden = self._unfuse(hidden)
+        outputs = self._gate_outputs(candidates, inputs)
+        outputs[self.text_port] = self.classifier(hidden)
+        self.hidden = hidden
+        return outputs
+
+    def decode(self, logits: torch.Tensor) -> str | tuple[str, ...]:
+        """Greedy text for one tick. A batch retains one string per sample, including blanks."""
+        if logits.ndim not in (1, 2) or logits.size(-1) != self.empty_id + 1:
+            raise ValueError("Expected one vocabulary-logit vector per sample, including the empty class.")
+        ids = logits.argmax(dim=-1).reshape(-1).tolist()
+        pieces = tuple("" if index == self.empty_id else self.vocabulary[index] for index in ids)
+        return pieces[0] if logits.ndim == 1 else pieces
+
+    def external_output(self, target: str):
+        if target != self.text_port:
+            return super().external_output(target)
+        pieces = self.decode(self.y[target])
+        return pieces if any(pieces) else None

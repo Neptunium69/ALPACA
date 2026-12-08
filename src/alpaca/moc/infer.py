@@ -61,7 +61,9 @@ class MoCManager:
             raise ValueError("Supply a MoC graph before running inference.")
 
         async def publish(channel, value):
-            await self.output_port.put(OutputSample(channel, value.detach().clone()))
+            if isinstance(value, torch.Tensor):
+                value = value.detach().clone()
+            await self.output_port.put(OutputSample(channel, value))
 
         await self.model.run(sources=sources, on_output=publish, inference=True)
 

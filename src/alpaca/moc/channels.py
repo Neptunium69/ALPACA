@@ -22,15 +22,18 @@ class InputChannel:
 
 @dataclass(frozen=True)
 class OutputChannel:
-    """Expose the component's outgoing gate or memory port with this name."""
+    """Expose a named cognition readout, outgoing gate or memory port."""
     name: str
     component: str
+
+
+OutputValue = torch.Tensor | str | tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class OutputSample:
     channel: OutputChannel
-    value: torch.Tensor
+    value: OutputValue
 
 
 async def _worker_step(function, inputs, inference):
