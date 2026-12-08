@@ -1,5 +1,8 @@
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from inspect import isawaitable
+from .channels import _worker_step
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from math import prod
 import math
 from typing import Any, cast
@@ -113,12 +116,14 @@ class Cognition(nn.Module):
         self.hidden=y[1]
         return self._gate_outputs(y[0], X)
 
-    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], None] | None = None):
+    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False):
         while not stopflag.is_set():
             X=self.entry.copy()
-            self.y = await asyncio.to_thread(self, X)
+            self.y = await _worker_step(self, X, inference)
             if on_step is not None:
-                on_step(self.name)
+                publication = on_step(self.name)
+                if isawaitable(publication):
+                    await publication
             try:
                 await asyncio.wait_for(stopflag.wait(), timeout=self.interval)
             except TimeoutError:
@@ -284,3 +289,51 @@ class ViTCognition(Cog1D):
             features = torch.cat([features, *(regular[source] for source in self.input_names)], dim=-1)
         tokens, self.hidden = self._unfuse(self.fc1(features))
         return self._gate_outputs(tokens, inputs)
+
+
+class TextEncoder(Cog1D):
+    """Read one queued token per MoC tick and publish the recurrent state through gates.
+
+    submit_text queues a complete message, including its end marker. The default
+    tokenizer uses UTF-8 bytes. A custom tokenizer must return IDs in [0, vocab_size).
+    Each instance owns one text stream, shared across any batched feedback.
+    """
+
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int], outgoing: Mapping[str, int | tuple[int, int]], hidden_size: int, *, embedding_size: int = 32, vocab_size: int = 256, tokenize: Callable[[str], Iterable[int]] = str.encode):
+        if vocab_size <= 0 or embedding_size <= 0 or hidden_size <= 0:
+            raise ValueError("Vocabulary, embedding and hidden sizes must be positive.")
+        if tokenize is str.encode and vocab_size < 256:
+            raise ValueError("The UTF-8 tokenizer requires at least 256 vocabulary entries.")
+        if any(width <= 0 or source.startswith("HIDDEN_") for source, width in incoming.items()):
+            raise ValueError("Feedback must declare positive widths and ordinary source names.")
+
+        cell = nn.GRUCell(embedding_size + sum(incoming.values()), hidden_size)
+        super().__init__(cell, name, interval, hidden_shape=hidden_size, gates=outgoing)
+        self.input_names = tuple(sorted(incoming))
+        self.tokenize = tokenize
+        self.end_id = vocab_size
+        self.idle_id = vocab_size + 1
+        self.embedding = nn.Embedding(vocab_size + 2, embedding_size)
+        self._pending: deque[int] = deque()
+
+    def submit_text(self, text: str) -> None:
+        """Append one message atomically, preserving repeated IDs and empty messages."""
+        ids = tuple(self.tokenize(text))
+        if any(type(token) is not int or not 0 <= token < self.end_id for token in ids):
+            raise ValueError(f"Tokenizer IDs must be integers in [0, {self.end_id}).")
+        self._pending.extend((*ids, self.end_id))
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        # Only the cognition worker consumes the queue. Producers append at the tail.
+        token = self._pending[0] if self._pending else self.idle_id
+        token_id = self.embedding.weight.new_tensor(token, dtype=torch.long)
+        feedback = [inputs[source] for source in self.input_names]
+        batch = torch.broadcast_shapes(self.hidden.shape[:-1], *(value.shape[:-1] for value in feedback))
+        features = torch.cat([value.expand(*batch, -1) for value in (self.embedding(token_id), *feedback)], dim=-1)
+        hidden = self.model(features, self.hidden.expand(*batch, -1))
+        candidates, hidden = self._unfuse(hidden)
+        outputs = self._gate_outputs(candidates, inputs)
+        self.hidden = hidden
+        if token != self.idle_id:
+            self._pending.popleft()
+        return outputs

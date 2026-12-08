@@ -1,6 +1,8 @@
 import asyncio
+from inspect import isawaitable
+from .channels import _worker_step
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import cast
 import torch
 from torch import nn
@@ -380,16 +382,18 @@ class Memory(nn.Module):
                 setattr(self, name, torch.empty_like(value, device=self.positions.device))
         super()._load_from_state_dict(state_dict,prefix,local_metadata,strict,missing_keys,unexpected_keys,error_msgs)
 
-    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], None] | None = None):
+    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False):
         if self._running:
             raise RuntimeError("Memory is already running.")
         self._running = True
         try:
             while not stopflag.is_set():
                 inputs = self.entry.copy()
-                await asyncio.to_thread(self.step, inputs)
+                await _worker_step(self.step, inputs, inference)
                 if on_step is not None:
-                    on_step(self.name)
+                    publication = on_step(self.name)
+                    if isawaitable(publication):
+                        await publication
                 try:
                     await asyncio.wait_for(stopflag.wait(), timeout=self.interval)
                 except TimeoutError:

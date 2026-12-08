@@ -2,9 +2,11 @@ import torch
 from .cognition import Cognition
 from .memory import Memory
 import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from .channels import InputChannel, OutputChannel
 
 class MoC():
-    def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,fc:bool=False) -> None:
+    def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,fc:bool=False, *, inputs: Sequence[InputChannel] = (), outputs: Sequence[OutputChannel] = ()) -> None:
         self._models:dict[str,Cognition | Memory]={cog.name: cog for cog in cogs}
         if len(self._models) != len(cogs):
             raise ValueError("Cognition names must be unique.")
@@ -12,10 +14,49 @@ class MoC():
         self._stopflag=asyncio.Event()
         self.initflag=False
         self._running=False
+        self.input_channels = tuple(inputs)
+        self.output_channels = tuple(outputs)
+        self._validate_channels()
         self.fc = fc
         self._fc_token_shape = (tokens, embedding_dims)
         if self.fc:
             self._fully_connect()
+
+    def _validate_channels(self):
+        for channels, kind in ((self.input_channels, InputChannel), (self.output_channels, OutputChannel)):
+            if any(not isinstance(ch, kind) for ch in channels):
+                raise TypeError(f"Expected {kind.__name__} declarations.")
+            if len({ch.name for ch in channels}) != len(channels):
+                raise ValueError("Channel names must be unique within each direction.")
+            for ch in channels:
+                if not ch.name or ch.name.startswith("HIDDEN_") or ch.name in self._models:
+                    raise ValueError(f"Invalid external channel name {ch.name!r}.")
+                if ch.component not in self._models:
+                    raise ValueError(f"Unknown channel component {ch.component!r}.")
+                component = self._models[ch.component]
+                if isinstance(ch, OutputChannel) and ch.name not in component.shape:
+                    raise ValueError(f"Missing output port {ch.component}.{ch.name}.")
+                if isinstance(ch, InputChannel) and isinstance(component, Memory):
+                    if component.token_shapes.get(ch.name) != ch.shape:
+                        raise ValueError(f"Input {ch.name!r} must match the declared memory port.")
+
+    async def _read_input(self, channel, read):
+        component = self._models[channel.component]
+        reference = component.entry[channel.name]
+        clock = asyncio.get_running_loop()
+        period = 1 / channel.rate_hz
+        next_entry = clock.time()
+        while not self._stopflag.is_set():
+            started = clock.time()
+            value = await read()
+            if not isinstance(value, torch.Tensor) or value.shape != channel.shape:
+                raise ValueError(f"Input {channel.name!r} requires a tensor of shape {channel.shape}.")
+            # A delayed read followed by an immediate one must still respect the entry rate.
+            if clock.time() < next_entry:
+                await asyncio.sleep(next_entry - clock.time())
+            component.entry[channel.name] = value.detach().to(reference, copy=True)
+            next_entry = clock.time() + period
+            await asyncio.sleep(max(0, started + period - clock.time()))
 
     def _fully_connect(self) -> None:
         """Use one gate per ordered pair with a cognition at either end."""
@@ -27,11 +68,16 @@ class MoC():
 
         for name, cog in self._models.items():
             if isinstance(cog, Memory):
-                if cog.token_shapes != memory_ports:
-                    cog.set_ports(memory_ports)
+                ports = memory_ports.copy()
+                for ch in (*self.input_channels, *self.output_channels):
+                    if ch.component == name:
+                        ports[ch.name] = cog.token_shape(ch.name)
+                if cog.token_shapes != ports:
+                    cog.set_ports(ports)
                 continue
             destinations = set(self._models) - {name}
-            cog.remove_gates([target for target in cog.shape if target not in destinations or cog.token_shape(target) != self._fc_token_shape])
+            external = {ch.name for ch in self.output_channels if ch.component == name}
+            cog.remove_gates([target for target in cog.shape if target not in external and (target not in destinations or cog.token_shape(target) != self._fc_token_shape)])
             cog.add_gates({target: self._fc_token_shape for target in sorted(destinations) if target not in cog.shape})
 
     def add_cogs(self,cogs:list[Cognition | Memory]) -> None:
@@ -46,9 +92,18 @@ class MoC():
         for cog in cogs:
             self._models.pop(cog)
         self.initflag=False
-    async def run(self):
+    async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,
+                  on_output: Callable[[OutputChannel, torch.Tensor], Awaitable[None]] | None = None, inference: bool = False):
+        """Run the graph and its external input readers until stopped."""
+
         if self._running:
             raise RuntimeError("MoC is already running.")
+        self._validate_channels()
+        sources = {} if sources is None else dict(sources)
+        if sources.keys() != {ch.name for ch in self.input_channels}:
+            raise ValueError("Supply one asynchronous reader for each declared input channel.")
+        external_inputs = {(ch.component, ch.name) for ch in self.input_channels}
+        external_outputs = {(ch.component, ch.name) for ch in self.output_channels}
         self._running=True
         try:
             if self.initflag is False:
@@ -63,6 +118,8 @@ class MoC():
                     if any(not isinstance(target, str) or type(width) is not int or width <= 0 for target, width in cog.shape.items()):
                         raise ValueError(f"Invalid output schema for {cog.name!r}.")
                     for target, width in sorted(cog.shape.items()):
+                        if (cog.name, target) in external_outputs or (isinstance(cog, Memory) and (cog.name, target) in external_inputs):
+                            continue
                         if target not in self._models:
                             raise ValueError(f"{cog.name!r} targets unknown cognition {target!r}.")
                         receiver = self._models[target]
@@ -74,7 +131,7 @@ class MoC():
                 # Allocate each input separately, on its receiver's device/dtype.
                 entries:dict[str,dict[str,torch.Tensor]]={}
                 for name,cog in self._models.items():
-                    layout = cog.shape if isinstance(cog, Memory) else incoming[name]
+                    layout = {k: v for k, v in cog.shape.items() if k in self._models} if isinstance(cog, Memory) else incoming[name]
                     reference = next(cog.parameters(), None)
                     if reference is None:
                         reference = next((buffer for buffer in cog.buffers() if buffer.is_floating_point()), None)
@@ -92,19 +149,59 @@ class MoC():
                             else:
                                 input_shape = (1, width)
                         entries[name][source] = reference.new_zeros(input_shape) if reference is not None else torch.zeros(input_shape)
+                for ch in self.input_channels:
+                    receiver = self._models[ch.component]
+                    reference = receiver.positions if isinstance(receiver, Memory) else receiver.hidden
+                    entries[ch.component][ch.name] = reference.new_zeros(ch.shape)
+                for ch in self.output_channels:
+                    sender = self._models[ch.component]
+                    if isinstance(sender, Cognition):
+                        # External consumers have no recurrent hidden state to condition a gate.
+                        entries[ch.component]["HIDDEN_" + ch.name] = sender.hidden.new_empty(0)
                 for name,cog in self._models.items():
                     cog.entry = entries[name]
                 self.connections = connections
                 self.initflag=True
 
-            for name in self._models:
+            for name, component in self._models.items():
+                if inference:
+                    component.eval()
                 self._refresh_entries(name)
             self._stopflag.clear()
+            by_sender = {}
+            for ch in self.output_channels:
+                by_sender.setdefault(ch.component, []).append(ch)
+
+            channel_tasks = set()
+
+            async def publish(source):
+                self._refresh_entries(source)
+                if self._stopflag.is_set():
+                    return
+                worker = asyncio.current_task()
+                channel_tasks.add(worker)
+                try:
+                    for ch in by_sender[source]:
+                        await on_output(ch, self._models[source].y[ch.name])
+                finally:
+                    channel_tasks.discard(worker)
+
             async with asyncio.TaskGroup() as group:
+                options = {"inference": True} if inference else {}
                 for name, cog in self._models.items():
-                    group.create_task(cog.run(self._stopflag, on_step=self._refresh_entries), name=name)
+                    callback = publish if on_output is not None and name in by_sender else self._refresh_entries
+                    group.create_task(cog.run(self._stopflag, on_step=callback, **options), name=name)
+                for ch in self.input_channels:
+                    channel_tasks.add(group.create_task(self._read_input(ch, sources[ch.name]), name=f"input:{ch.name}"))
+                if self.input_channels or (self.output_channels and on_output is not None):
+                    await self._stopflag.wait()
+                    # Readers and backpressured publishers can be waiting indefinitely.
+                    # Workers still computing finish and publish their internal state.
+                    for task in channel_tasks:
+                        task.cancel()
         finally:
             self._running=False
+            self.initflag=False
 
     def _refresh_entries(self, source: str) -> None:
         """Publish one component's token outputs and context on the event loop."""
