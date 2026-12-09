@@ -455,6 +455,175 @@ class SpatialTokenCognition(Cog1D):
         return outputs
 
 
+class SpatialFieldCognition(Cog1D):
+    """Maintain a world-fixed 3D feature field and answer learned peer queries.
+
+    field_shape is (depth, height, width), with adjacent cells separated by
+    voxel_size world units. write maps sensor coordinates through an optional
+    sensor-to-world homogeneous pose. Incoming peer tokens attend to field cells;
+    their pooled readout is published through the usual MoC gates.
+    """
+
+    inputs_tokens = True
+
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]], field_shape: tuple[int, int, int], hidden_size: int = 64, *, origin: Sequence[float] = (0.0, 0.0, 0.0), voxel_size: float = 1.0, updater: nn.Module | None = None) -> None:
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("interval must be finite and positive.")
+        if len(field_shape) != 3 or any(type(n) is not int or n <= 0 for n in (*field_shape, hidden_size)):
+            raise ValueError("field_shape and hidden_size must contain positive integers.")
+        if len(origin) != 3 or any(not math.isfinite(value) for value in origin):
+            raise ValueError("origin must contain three finite world coordinates.")
+        if not math.isfinite(voxel_size) or voxel_size <= 0:
+            raise ValueError("voxel_size must be finite and positive.")
+        layouts = _token_layouts(incoming)
+        if updater is None:
+            updater = nn.Sequential(
+                nn.Conv3d(2 * hidden_size + 2, hidden_size, 3, padding=1),
+                nn.GELU(),
+                nn.Conv3d(hidden_size, hidden_size, 3, padding=1),
+            )
+        super().__init__(updater, name, interval, hidden_shape=hidden_size, gates=outgoing)
+        self.input_shapes = layouts
+        self.field_shape = field_shape
+        self.voxel_size = voxel_size
+        self.register_buffer("origin", self.hidden.new_tensor(origin))
+        self.register_buffer("extent", self.hidden.new_tensor(field_shape) * voxel_size)
+        self.register_buffer("field", self.hidden.new_zeros((hidden_size, *field_shape)))
+        self.register_buffer("observation_mask", self.hidden.new_zeros((1, *field_shape)))
+        self.register_buffer("timestamps", self.hidden.new_zeros((1, *field_shape)))
+        axes = [torch.linspace(-1, 1, size, device=self.hidden.device, dtype=self.hidden.dtype) for size in field_shape]
+        coordinates = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+        self.register_buffer("coordinates", coordinates, persistent=False)
+        self.state_features = nn.Linear(hidden_size + 1, hidden_size)
+        self.position_features = nn.Linear(3, hidden_size, bias=False)
+        self.query_projections = nn.ModuleDict({source: nn.Linear(shape[1], hidden_size) for source, shape in layouts.items()})
+        self.recurrent = nn.GRUCell(2 * hidden_size, hidden_size)
+
+    def init_hidden(self, hidden: torch.Tensor | None = None) -> None:
+        """Clear the field and observation history, optionally restoring a batch."""
+        super().init_hidden(hidden)
+        self.field = torch.zeros_like(self.field)
+        self.observation_mask = torch.zeros_like(self.observation_mask)
+        self.timestamps = torch.zeros_like(self.timestamps)
+
+    def detach_state(self) -> None:
+        """Retain the field at a truncated training boundary."""
+        self.hidden = self.hidden.detach()
+        self.field = self.field.detach()
+        self.observation_mask = self.observation_mask.detach()
+        self.timestamps = self.timestamps.detach()
+
+    def write(self, features: torch.Tensor, coordinates: torch.Tensor, pose: torch.Tensor | None = None, observation_mask: torch.Tensor | None = None, timestamp: float | torch.Tensor | None = None) -> None:
+        """Fuse sparse features into observed cells; empty observations may use zero features."""
+        if features.ndim < 1 or features.shape[-1] != self.hidden.size(-1):
+            raise ValueError(f"features must have shape [..., {self.hidden.size(-1)}].")
+        if coordinates.ndim < 1 or coordinates.shape[-1] != 3 or coordinates.shape[:-1] != features.shape[:-1]:
+            raise ValueError("coordinates must have the same leading shape as features and a final width of 3.")
+        features = features.to(self.field)
+        coordinates = coordinates.to(self.field)
+        if not torch.isfinite(features).all() or not torch.isfinite(coordinates).all():
+            raise ValueError("features and coordinates must be finite.")
+        if pose is None:
+            pose = torch.eye(4, device=self.field.device, dtype=self.field.dtype)
+        else:
+            pose = pose.to(self.field)
+        if pose.shape != (4, 4) or not torch.isfinite(pose).all():
+            raise ValueError("pose must be a finite 4x4 sensor-to-world homogeneous transform.")
+
+        sample_shape = features.shape[:-1]
+        if observation_mask is None:
+            observation_mask = torch.ones(sample_shape, device=self.field.device, dtype=self.field.dtype)
+        else:
+            observation_mask = observation_mask.to(self.field).expand(sample_shape)
+        if not torch.isfinite(observation_mask).all() or ((observation_mask < 0) | (observation_mask > 1)).any():
+            raise ValueError("observation_mask must be broadcastable to the samples and contain values in [0, 1].")
+        if timestamp is None:
+            timestamp = 0.0
+        timestamp = self.field.new_tensor(timestamp).expand(sample_shape)
+        if not torch.isfinite(timestamp).all():
+            raise ValueError("timestamp must be finite and broadcastable to the samples.")
+
+        world = coordinates @ pose[:3, :3].T + pose[:3, 3]
+        indices = ((world - self.origin) / self.voxel_size).floor().to(torch.long)
+        shape = self.origin.new_tensor(self.field_shape).to(torch.long)
+        valid = (observation_mask > 0) & (indices >= 0).all(-1) & (indices < shape).all(-1)
+        flat_indices = (indices[..., 0] * self.field_shape[1] + indices[..., 1]) * self.field_shape[2] + indices[..., 2]
+        selected = valid.reshape(-1)
+        if not selected.any():
+            return
+        linear = flat_indices.reshape(-1)[selected]
+        values = features.reshape(-1, self.hidden.size(-1))[selected]
+        weights = observation_mask.reshape(-1)[selected]
+        times = timestamp.reshape(-1)[selected]
+        cell_count = prod(self.field_shape)
+
+        sums = self.field.new_zeros((cell_count, self.hidden.size(-1))).index_add_(0, linear, values * weights.unsqueeze(-1))
+        weight_sums = self.field.new_zeros((cell_count, 1)).index_add_(0, linear, weights.unsqueeze(-1))
+        evidence = (sums / weight_sums.clamp_min(torch.finfo(self.field.dtype).eps)).T.reshape(1, *self.field.shape)
+        evidence_mask = self.field.new_zeros(cell_count).index_reduce_(0, linear, weights, "amax", include_self=True).reshape(1, 1, *self.field_shape)
+        evidence_time = self.field.new_full((cell_count,), -math.inf).index_reduce_(0, linear, times, "amax", include_self=True).reshape_as(evidence_mask)
+        evidence_time = torch.where(evidence_mask > 0, evidence_time, self.field.new_zeros(()))
+
+        previous = self.field.unsqueeze(0)
+        proposal = self.model(torch.cat((previous, evidence, evidence_mask, self.observation_mask.unsqueeze(0)), dim=1))
+        if proposal.shape != previous.shape:
+            raise ValueError(f"updater must return shape {tuple(previous.shape)}, got {tuple(proposal.shape)}.")
+        write_mask = evidence_mask > 0
+        self.field = torch.where(write_mask, proposal, previous).squeeze(0)
+        self.observation_mask = torch.maximum(self.observation_mask, evidence_mask.squeeze(0))
+        self.timestamps = torch.where(write_mask.squeeze(0), torch.maximum(self.timestamps, evidence_time.squeeze(0)), self.timestamps)
+
+    def _region(self, minimum: Sequence[float] | torch.Tensor | None, maximum: Sequence[float] | torch.Tensor | None) -> tuple[slice, slice, slice]:
+        if minimum is None and maximum is None:
+            return tuple(slice(None) for _ in self.field_shape)
+        if minimum is None or maximum is None:
+            raise ValueError("minimum and maximum must be supplied together.")
+        minimum = self.origin.new_tensor(minimum)
+        maximum = self.origin.new_tensor(maximum)
+        if minimum.shape != (3,) or maximum.shape != (3,) or not torch.isfinite(minimum).all() or not torch.isfinite(maximum).all() or (maximum <= minimum).any():
+            raise ValueError("Query bounds must be finite world-space triples with maximum greater than minimum.")
+        shape = self.origin.new_tensor(self.field_shape)
+        lower = torch.minimum(((minimum - self.origin) / self.voxel_size).floor().clamp_min(0), shape).to(torch.long)
+        upper = torch.minimum(((maximum - self.origin) / self.voxel_size).ceil().clamp_min(0), shape).to(torch.long)
+        if (upper <= lower).any():
+            raise ValueError("The query region does not intersect the field extent.")
+        return tuple(slice(int(start), int(stop)) for start, stop in zip(lower, upper))
+
+    def read_region(self, minimum: Sequence[float] | torch.Tensor, maximum: Sequence[float] | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return features, observation weights and timestamps in a world-space box."""
+        region = self._region(minimum, maximum)
+        return self.field[(slice(None), *region)], self.observation_mask[(slice(None), *region)], self.timestamps[(slice(None), *region)]
+
+    def query(self, inputs: dict[str, torch.Tensor], minimum: Sequence[float] | torch.Tensor | None = None, maximum: Sequence[float] | torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """Read the whole field or a world-space region without changing its contents."""
+        regular = self._communication_inputs(inputs)
+        projected = []
+        for source, shape in self.input_shapes.items():
+            tokens = _input_tokens(regular, source, shape)
+            projected.append(self.query_projections[source](tokens))
+        batch = torch.broadcast_shapes(self.hidden.shape[:-1], *(tokens.shape[:-2] for tokens in projected))
+        messages = torch.cat([tokens.expand(*batch, tokens.size(-2), tokens.size(-1)) for tokens in projected], dim=-2)
+
+        region = self._region(minimum, maximum)
+        features = self.field[(slice(None), *region)].permute(1, 2, 3, 0).reshape(-1, self.hidden.size(-1))
+        observed = self.observation_mask[(slice(None), *region)].permute(1, 2, 3, 0).reshape(-1, 1)
+        positions = self.coordinates[region].reshape(-1, 3)
+        values = self.state_features(torch.cat((features, observed), dim=-1)) + self.position_features(positions)
+        values = values.expand(*batch, values.size(-2), values.size(-1))
+        scores = messages @ values.transpose(-1, -2) / math.sqrt(self.hidden.size(-1))
+        attended = scores.softmax(-1) @ values
+        summary = values.mean(dim=-2)
+        recurrent_input = torch.cat((attended.mean(dim=-2), summary.expand(*batch, -1)), dim=-1)
+        hidden = self.recurrent(recurrent_input, self.hidden.expand(*batch, -1))
+        candidates, hidden = self._unfuse(hidden)
+        outputs = self._gate_outputs(candidates, inputs)
+        self.hidden = hidden
+        return outputs
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return self.query(inputs)
+
+
 class DiffusionCognition(Cog1D):
     """Denoise a spatial latent once per publication period and read it with a patch ViT.
 
