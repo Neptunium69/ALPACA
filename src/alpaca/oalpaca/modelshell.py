@@ -129,6 +129,7 @@ class InferenceShell:
         self.root = Path(root_dir)
         self.live_sessions: dict[int, Session] = {}
         self.session_names: dict[int, Path] = {}
+        self.model_name=self.model.model_name
         self.next_id = 0
         self.channels = {
             declaration.name: CommunicationChannel(declaration)

@@ -733,31 +733,22 @@ class TextEncoder(Cog1D):
         return outputs
 
 
-class TextDecoder(Cog1D):
+class GeneralDecoderCognition(Cog1D):
+    """Attend to incoming tokens and publish a learned readout through MoC gates."""
+
     inputs_tokens = True
 
-    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]] | None = None, *, vocabulary: Sequence[str], token_width: int = 64, heads: int = 4, hidden_size: int = 64, text_port: str = "text"):
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]] | None = None, *, token_width: int = 64, heads: int = 4, hidden_size: int = 64):
         if any(type(n) is not int or n <= 0 for n in (token_width, heads, hidden_size)) or token_width % heads:
             raise ValueError("Widths and heads must be positive integers, and heads must divide token_width.")
-        if not isinstance(text_port, str) or not text_port or text_port.startswith("HIDDEN_"):
-            raise ValueError("text_port must be a nonempty, ordinary output name.")
-        if isinstance(vocabulary, str) or not vocabulary or any(not isinstance(piece, str) or not piece for piece in vocabulary):
-            raise ValueError("Supply a sequence of nonempty text pieces. The decoder adds its own empty class.")
-        if len(set(vocabulary)) != len(vocabulary):
-            raise ValueError("Vocabulary pieces must be unique.")
 
         layouts = _token_layouts(incoming)
-        self.readout_ports = (text_port,)
         attention = nn.MultiheadAttention(token_width, heads, batch_first=True)
         super().__init__(attention, name, interval, hidden_shape=hidden_size, gates=outgoing)
         self.input_shapes = layouts
-        self.vocabulary = tuple(vocabulary)
-        self.empty_id = len(self.vocabulary)
-        self.text_port = text_port
         self.projections = nn.ModuleList(nn.Sequential(nn.Linear(width, token_width), nn.GELU(), nn.Linear(token_width, token_width)) for _, width in layouts.values())
         slots = sum(count for count, _ in layouts.values())
         self.readout = nn.Sequential(nn.Linear(slots * token_width, hidden_size), nn.GELU())
-        self.classifier = nn.Linear(hidden_size, self.empty_id + 1)
 
     def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         projected = [ffn(_input_tokens(inputs, source, shape)) for (source, shape), ffn in zip(self.input_shapes.items(), self.projections)]
@@ -767,8 +758,29 @@ class TextDecoder(Cog1D):
         hidden = self.readout(attended.flatten(-2))
         candidates, hidden = self._unfuse(hidden)
         outputs = self._gate_outputs(candidates, inputs)
-        outputs[self.text_port] = self.classifier(hidden)
         self.hidden = hidden
+        return outputs
+
+
+class TextDecoder(GeneralDecoderCognition):
+    def __init__(self, name: str, interval: float, incoming: Mapping[str, int | tuple[int, int]], outgoing: Mapping[str, int | tuple[int, int]] | None = None, *, vocabulary: Sequence[str], token_width: int = 64, heads: int = 4, hidden_size: int = 64, text_port: str = "text"):
+        if not isinstance(text_port, str) or not text_port or text_port.startswith("HIDDEN_"):
+            raise ValueError("text_port must be a nonempty, ordinary output name.")
+        if isinstance(vocabulary, str) or not vocabulary or any(not isinstance(piece, str) or not piece for piece in vocabulary):
+            raise ValueError("Supply a sequence of nonempty text pieces. The decoder adds its own empty class.")
+        if len(set(vocabulary)) != len(vocabulary):
+            raise ValueError("Vocabulary pieces must be unique.")
+
+        self.readout_ports = (text_port,)
+        super().__init__(name, interval, incoming, outgoing, token_width=token_width, heads=heads, hidden_size=hidden_size)
+        self.vocabulary = tuple(vocabulary)
+        self.empty_id = len(self.vocabulary)
+        self.text_port = text_port
+        self.classifier = nn.Linear(hidden_size, self.empty_id + 1)
+
+    def forward(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        outputs = super().forward(inputs)
+        outputs[self.text_port] = self.classifier(self.hidden)
         return outputs
 
     def decode(self, logits: torch.Tensor) -> str | tuple[str, ...]:
