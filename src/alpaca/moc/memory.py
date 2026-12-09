@@ -29,12 +29,14 @@ class Memory(nn.Module):
     inputs_tokens = True
     outputs_tokens = True
 
-    def __init__(self,high: float,low: float,dims: int,size: int,device,interval: float,shape: Mapping[str, int | tuple[int, int]],name: str,*,connection_radius: float | None = None,token_slots: int = 1,embedding_dims: int | None = None,plasticity_rate: float = 0.01,plasticity_hidden: int = 32,weight_clip: float = 1.0,dtype: torch.dtype | None = None) -> None:
+    def __init__(self,high: float,low: float,dims: int,size: int,device,interval: float,shape: Mapping[str, int | tuple[int, int]],name: str,*,connection_radius: float | None = None,token_slots: int = 1,embedding_dims: int | None = None,plasticity_rate: float = 0.01,plasticity_hidden: int = 32,weight_clip: float = 1.0,dtype: torch.dtype | None = None,s: int = 1,m: int = 1) -> None:
         super().__init__()
         if not math.isfinite(low) or not math.isfinite(high) or high <= low:
             raise ValueError("Position bounds must be finite and high must exceed low.")
         if type(dims) is not int or type(size) is not int or dims <= 0 or size <= 0:
             raise ValueError("Spatial dimensions and neuron count must be positive integers.")
+        if type(s) is not int or type(m) is not int or s <= 0 or m <= 0:
+            raise ValueError("Static and memory depths must be positive integers.")
         if embedding_dims is None:
             embedding_dims = dims
         if type(embedding_dims) is not int or type(token_slots) is not int or embedding_dims <= 0 or token_slots <= 0:
@@ -62,6 +64,8 @@ class Memory(nn.Module):
         self.connection_radius = connection_radius
         self.token_slots = token_slots
         self.embedding_dims = embedding_dims
+        self.s = s
+        self.m = m
         self.plasticity_rate = plasticity_rate
         self.weight_clip = weight_clip
         self.plasticity_enabled = True
@@ -71,8 +75,11 @@ class Memory(nn.Module):
         self._graph_initialized = False
 
         self.positions = nn.Parameter(torch.rand(size, dims, device=device, dtype=dtype) * (high - low) + low)
-        self.initial_neuron_weight = nn.Parameter(0.2 * torch.randn(size, embedding_dims, embedding_dims, device=device, dtype=dtype) / math.sqrt(embedding_dims))
-        self.neuron_bias = nn.Parameter(torch.zeros(size, embedding_dims, device=device, dtype=dtype))
+        weight_scale = 0.2 / math.sqrt(embedding_dims)
+        self.static_neuron_weight = nn.Parameter(weight_scale * torch.randn(s, size, embedding_dims, embedding_dims, device=device, dtype=dtype))
+        self.static_neuron_bias = nn.Parameter(torch.zeros(s, size, embedding_dims, device=device, dtype=dtype))
+        self.initial_neuron_weight = nn.Parameter(weight_scale * torch.randn(m, size, embedding_dims, embedding_dims, device=device, dtype=dtype))
+        self.neuron_bias = nn.Parameter(torch.zeros(m, size, embedding_dims, device=device, dtype=dtype))
         self.send_weight = nn.Parameter(torch.ones(size, device=device, dtype=dtype))
         self.receive_weight = nn.Parameter(torch.ones(size, device=device, dtype=dtype))
         self.external_write = nn.Parameter(torch.ones(size, device=device, dtype=dtype))
@@ -149,9 +156,10 @@ class Memory(nn.Module):
         if self.training != mode and not self._structure_finalized:
             self._graph_initialized = False
         super().train(mode)
-        self.positions.requires_grad_(mode and not self._structure_finalized)
-        if not mode:
-            self.positions.grad = None
+        for parameter in (self.positions, self.static_neuron_weight, self.static_neuron_bias):
+            parameter.requires_grad_(mode and not self._structure_finalized)
+            if not mode:
+                parameter.grad = None
         return self
 
     @torch.no_grad()
@@ -277,14 +285,23 @@ class Memory(nn.Module):
             raise ValueError("Modulation must be finite.")
         return self.positions.new_full((count,), value)
 
+    def _apply_neuron_layers(self, inputs: torch.Tensor, weights: torch.Tensor, biases: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        layer_inputs = []
+        layer_outputs = []
+        for weight, bias in zip(weights, biases):
+            layer_inputs.append(inputs)
+            inputs = F.gelu(torch.einsum("nsd,nde->nse", inputs, weight) + bias[:, None, :])
+            layer_outputs.append(inputs)
+        return inputs, torch.stack(layer_inputs), torch.stack(layer_outputs)
+
     def _update_neuron_weights(self,local: torch.Tensor,message: torch.Tensor,modulation: float | torch.Tensor) -> torch.Tensor:
-        features = torch.stack((local.mean(dim=(-2, -1)),message.mean(dim=(-2, -1)),(local - message).abs().mean(dim=(-2, -1)),self._modulation(modulation, local.size(0))),dim=-1)
+        features = torch.stack((local.mean(dim=(-2, -1)),message.mean(dim=(-2, -1)),(local - message).abs().mean(dim=(-2, -1)),self._modulation(modulation, local.size(1))[None, :].expand(self.m, -1)),dim=-1)
         write, retain = self.neuron_plasticity(features)
-        correlation = torch.einsum("nsd,nse->nde", local, message) / self.token_slots
+        correlation = torch.einsum("mnsd,mnse->mnde", local, message) / self.token_slots
         norm = correlation.square().sum(dim=(-2, -1), keepdim=True).sqrt()
         correlation = correlation / norm.clamp_min(torch.finfo(correlation.dtype).eps)
-        write = write[:, None, None]
-        retain = retain[:, None, None]
+        write = write[:, :, None, None]
+        retain = retain[:, :, None, None]
         updated = (retain * self.neuron_weight_state+ (1 - retain) * self.initial_neuron_weight+ self.plasticity_rate * write * correlation)
         return updated.clamp(-self.weight_clip, self.weight_clip)
 
@@ -310,7 +327,8 @@ class Memory(nn.Module):
         self._prepare_graph()
 
         local = self.token_state + self.external_write[:, None, None] * external[None, :, :]
-        message = F.gelu(torch.einsum("nsd,nde->nse", local, self.neuron_weight_state)+ self.neuron_bias[:, None, :])
+        static_message, _, _ = self._apply_neuron_layers(local, self.static_neuron_weight, self.static_neuron_bias)
+        message, memory_inputs, memory_outputs = self._apply_neuron_layers(static_message, self.neuron_weight_state, self.neuron_bias)
         source, target = self.edge_index
         strength = (self.edge_proximity* self.send_weight[source]* self.receive_weight[target]* self.edge_weight_state)
         recurrent = torch.zeros_like(local)
@@ -318,7 +336,7 @@ class Memory(nn.Module):
         activity = self.activity_norm(local + recurrent)
 
         if self.plasticity_enabled:
-            neuron_weight_state = self._update_neuron_weights(local, message, modulation)
+            neuron_weight_state = self._update_neuron_weights(memory_inputs, memory_outputs, modulation)
             if self._structure_finalized:
                 edge_weight_state = self._update_edge_weights(message, activity, modulation)
             else:
@@ -371,7 +389,10 @@ class Memory(nn.Module):
     def set_extra_state(self, state) -> None:
         self._structure_finalized = bool(state["structure_finalized"])
         self._graph_initialized = bool(state["graph_initialized"])
-        self.positions.requires_grad_(self.training and not self._structure_finalized)
+        trainable = self.training and not self._structure_finalized
+        self.positions.requires_grad_(trainable)
+        self.static_neuron_weight.requires_grad_(trainable)
+        self.static_neuron_bias.requires_grad_(trainable)
 
     def _load_from_state_dict(self,state_dict,prefix,local_metadata,strict,missing_keys,unexpected_keys,error_msgs) -> None:
         for name in ("edge_index", "edge_proximity", "initial_edge_weight", "edge_weight_state"):

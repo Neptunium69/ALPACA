@@ -3,6 +3,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from .channels import InputChannel, OutputChannel, OutputSample
 from .moc import MoC
 from .memory import Memory
+from .cognition import Cognition
 from safetensors import safe_open
 from safetensors.torch import save_file
 import torch
@@ -15,15 +16,17 @@ from datetime import datetime
 import shutil
 
 _EDGE_BUFFERS = ("edge_index", "edge_proximity", "initial_edge_weight", "edge_weight_state")
+_STATIC_MEMORY_PARAMETERS = ("static_neuron_weight", "static_neuron_bias")
 
 
 def _part_tensors(component, memory_part):
     if not isinstance(component, Memory):
         return {} if memory_part else dict(component.named_parameters())
     if not memory_part:
-        return {"positions": component.positions}
+        return {name: getattr(component, name) for name in ("positions", *_STATIC_MEMORY_PARAMETERS)}
     values = dict(component.named_parameters())
-    del values["positions"]
+    for name in ("positions", *_STATIC_MEMORY_PARAMETERS):
+        del values[name]
     values.update({name: getattr(component, name) for name in (*_EDGE_BUFFERS, "neuron_weight_state")})
     return values
 
@@ -157,6 +160,8 @@ class MoCManager:
                     if memory_part and key in _EDGE_BUFFERS:
                         value = value.to(dtype=target.dtype) if key != "edge_index" else value
                     elif torch.nn.parameter.is_lazy(target):
+                        if not isinstance(component, Cognition):
+                            raise ValueError(f"Unexpected lazy parameter {full_key}.")
                         if key.startswith("_gates.") and ".context_projection." in key:
                             _, peer_name, _, parameter = key.split(".")
                             if any(ch.component == name and ch.name == peer_name for ch in self.model.output_channels):
@@ -183,6 +188,8 @@ class MoCManager:
         return states
 
     def _apply_parts(self, *parts):
+        if self.model is None:
+            raise ValueError("Supply a matching MoC graph before loading weights.")
         for name, component in self.model._models.items():
             state = {}
             for part in parts:
@@ -192,7 +199,7 @@ class MoCManager:
                 component.load_state_dict(state, strict=False)
 
     def load_weight(self, path: str | Path) -> None:
-        """Restore cognition parameters and memory positions from export_weights."""
+        """Restore cognition parameters, memory positions and static neuron weights from export_weights."""
         self._apply_parts(self._read_part(path, memory_part=False))
 
     def load_memory(self, path: str | Path) -> None:
