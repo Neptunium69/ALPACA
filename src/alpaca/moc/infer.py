@@ -54,6 +54,12 @@ class MoCManager:
         """External channel declarations on the currently attached graph."""
         return [] if self.model is None else [*self.model.input_channels, *self.model.output_channels]
 
+    @property
+    def model_name(self)->str:
+        if self.model is None:
+            raise ValueError("No model loaded yet.")
+        return self.model.name
+
     async def run(self, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None):
         """Read each source at its model-declared rate and publish completed outputs in FIFO order.
 

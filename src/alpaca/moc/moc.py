@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from .channels import InputChannel, OutputChannel, OutputValue
 
 class MoC():
-    def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,fc:bool=False, *, inputs: Sequence[InputChannel] = (), outputs: Sequence[OutputChannel] = ()) -> None:
+    def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,name:str,fc:bool=False, *, inputs: Sequence[InputChannel] = (), outputs: Sequence[OutputChannel] = ()) -> None:
         self._models:dict[str,Cognition | Memory]={cog.name: cog for cog in cogs}
         if len(self._models) != len(cogs):
             raise ValueError("Cognition names must be unique.")
@@ -14,6 +14,7 @@ class MoC():
         self._stopflag=asyncio.Event()
         self.initflag=False
         self._running=False
+        self.name=name
         self.input_channels = tuple(inputs)
         self.output_channels = tuple(outputs)
         self._validate_channels()
@@ -93,8 +94,7 @@ class MoC():
         for cog in cogs:
             self._models.pop(cog)
         self.initflag=False
-    async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,
-                  on_output: Callable[[OutputChannel, OutputValue], Awaitable[None]] | None = None, inference: bool = False):
+    async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,on_output: Callable[[OutputChannel, OutputValue], Awaitable[None]] | None = None, inference: bool = False):
         """Run the graph and its external input readers until stopped."""
 
         if self._running:
