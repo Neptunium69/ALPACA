@@ -112,6 +112,10 @@ class Cognition(nn.Module):
     def _communication_inputs(inputs):
         return {name: value for name, value in inputs.items() if not name.startswith("HIDDEN_")}
 
+    @property
+    def channels(self):
+        return len(self._gates)
+
     def _gate_outputs(self, outputs, inputs):
         return {target: self._gates[target](values, inputs["HIDDEN_" + self.name], inputs["HIDDEN_" + target]) for target, values in outputs.items()}
     def _fuse(self,inputs:dict[str,Any],hidden:Any)->torch.Tensor:

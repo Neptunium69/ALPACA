@@ -16,7 +16,7 @@ visualization
 certification.py
 build/
 dist/
-goofing
+mocha
 *.egg-info/
 .venv/
 .mypy_cache/

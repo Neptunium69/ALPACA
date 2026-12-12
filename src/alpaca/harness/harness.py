@@ -6,7 +6,7 @@ import copy
 
 import torch
 
-from ..moc import MoCManager
+from ..moc import MoC, MoCManager
 from ..moc.channels import InputChannel, OutputChannel, OutputValue
 from ..oalpaca import InferenceShell
 
@@ -46,14 +46,14 @@ class Harness:
         self._plugin_routes: dict[str, dict[str, dict[str, str]]] = {}
         self._relay_tasks: dict[tuple[str, int], list[asyncio.Task]] = {}
 
-    def add_model(self, path: str | Path, tshell: str):
+    def add_model(self, path: str | Path, tshell: str, graph: MoC):
         """Adds model to inference shell."""
         if type(path) is not str:
             path_name = str(path)
         else:
             path_name = copy.copy(path)
             path = Path(path_name)
-        self.models[tshell] = InferenceShell(MoCManager(), path)
+        self.models[tshell] = InferenceShell(MoCManager(graph), Path(path).with_suffix(".sessions"))
         self.plugins[tshell] = {}
         self._plugin_routes[tshell] = {}
         try:
@@ -66,7 +66,7 @@ class Harness:
 
     def make_session(self, tshell: str, name: str):
         try:
-            self.models[tshell].create_session(name)
+            return self.models[tshell].create_session(name)
         except Exception as error:
             print(error)
 

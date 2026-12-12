@@ -173,7 +173,7 @@ class InferenceShell:
     def load_model(self, path: str):
         """Loads the base model."""
         directory = Path(path)
-        if directory.suffix != "moc":
+        if directory.suffix.lower() != ".moc":
             raise ValueError("Path entered is not a MoC model.")
         self.model.load_model(path)
 

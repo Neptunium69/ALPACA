@@ -152,6 +152,48 @@ class Memory(nn.Module):
         self.shape = {key: token_shape[0] * token_shape[1] for key, token_shape in token_shapes.items()}
         self.y = {key: self.positions.new_zeros(token_shape) for key, token_shape in token_shapes.items()}
 
+    def add_gates(self, gates: Mapping[str, int | tuple[int, int]], *, heads: int = 1):
+        """Does not replace all gates."""
+        if self._running:
+            raise RuntimeError("Stop Memory before changing its token interfaces.")
+        token_shapes: dict[str, tuple[int, int]] = {}
+        for key, layout in gates.items():
+            if not isinstance(key, str) or not key or "." in key:
+                raise ValueError("Port names must be non-empty strings without dots.")
+            if type(layout) is int:
+                if layout <= 0:
+                    raise ValueError("Port widths must be positive integers.")
+                token_shape = (1, layout)
+            elif isinstance(layout, tuple) and len(layout) == 2:
+                if any(type(value) is not int or value <= 0 for value in layout):
+                    raise ValueError("Token shapes must contain positive integers.")
+                token_shape = layout
+            else:
+                raise ValueError("shape must map cognition names to widths or (token slots, token width).")
+            token_shapes[key] = token_shape
+
+        encoders = nn.ModuleDict()
+        decoders = nn.ModuleDict()
+        output_width = self.token_slots * self.embedding_dims
+        for key, token_shape in token_shapes.items():
+            width = token_shape[0] * token_shape[1]
+            if key in self.token_shapes and self.token_shapes[key] == token_shape:
+                encoders[key] = self.token_encoders[key]
+                decoders[key] = self.token_decoders[key]
+            else:
+                encoders[key] = nn.Linear(width, output_width, device=self.positions.device, dtype=self.positions.dtype)
+                decoders[key] = nn.Linear(output_width, width, device=self.positions.device, dtype=self.positions.dtype)
+        for key,encoder in encoders.items():
+            self.token_encoders[key] = encoder
+        for key,decoder in decoders.items():
+            self.token_decoders[key] = decoder
+        for key,shape in token_shapes.items():
+            self.token_shapes[key] = shape
+        for key, token_shape in token_shapes.items():
+            self.shape[key]=token_shape[0] * token_shape[1]
+        for key, token_shape in token_shapes.items():
+            self.y[key]=self.positions.new_zeros(token_shape)
+
     def train(self, mode: bool = True):
         if self.training != mode and not self._structure_finalized:
             self._graph_initialized = False

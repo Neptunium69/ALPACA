@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from .channels import InputChannel, OutputChannel, OutputValue
 
 class MoC():
-    def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,name:str,fc:bool=False, *, inputs: Sequence[InputChannel] = (), outputs: Sequence[OutputChannel] = ()) -> None:
+    def __init__(self,cogs:list[Cognition | Memory],tokens:int,embedding_dims:int,n_batches:int,name:str, *, inputs: Sequence[InputChannel] = (), outputs: Sequence[OutputChannel] = ()) -> None:
         self._models:dict[str,Cognition | Memory]={cog.name: cog for cog in cogs}
         if len(self._models) != len(cogs):
             raise ValueError("Cognition names must be unique.")
@@ -18,10 +18,34 @@ class MoC():
         self.input_channels = tuple(inputs)
         self.output_channels = tuple(outputs)
         self._validate_channels()
-        self.fc = fc
         self._fc_token_shape = (tokens, embedding_dims)
-        if self.fc:
-            self._fully_connect()
+
+    def autobuild_moc(self,cogs:tuple[list[Cognition|Memory],list[Cognition|Memory],list[Cognition|Memory]], ir_bidrectional:bool, ro_bidirectional:bool, token_dims_ir:int=64, token_dims_ro:int=64, token_dims_r:int=128, bandwidth_ir:int=64, bandwidth_ro:int=64, bandwidth_r:int=128, r_heads:int=1,ir_heads:int=1, ro_heads:int=1):
+        """Automatically create a 3 layer sandwich MoC following a gradient shortcut free design."""
+        assert token_dims_ir>0 and token_dims_ro>0 and token_dims_r>0 and bandwidth_ir>0 and bandwidth_ro>0 and bandwidth_r>0, "Token dimensions and bandwidth must be positive."
+        input, reason, output=cogs
+        for cog in input+reason+output:
+            if cog.channels!=0:
+                raise ValueError("Do not configure gates for autobuild.")
+        for cog in input:
+            cog.add_gates({c.name:(bandwidth_ir,token_dims_ir) for c in reason}, heads=ir_heads)
+        for cog in reason:
+            cog.add_gates({c.name:(bandwidth_r,token_dims_r) for c in reason if c != cog}, heads=r_heads)
+        for cog in reason:
+            cog.add_gates({c.name:(bandwidth_ro,token_dims_ro) for c in output}, heads=ro_heads)
+
+        if ro_bidirectional:
+            for cog in output:
+                cog.add_gates({c.name:(bandwidth_ro,token_dims_ro) for c in reason}, heads=ro_heads)
+        if ir_bidrectional:
+            for cog in reason:
+                cog.add_gates({c.name:(bandwidth_ir,token_dims_ir) for c in input}, heads=ir_heads)
+
+        self.add_cogs(input)
+        self.add_cogs(reason)
+        self.add_cogs(output)
+
+        self._validate_channels()
 
     def _validate_channels(self):
         for channels, kind in ((self.input_channels, InputChannel), (self.output_channels, OutputChannel)):
@@ -35,11 +59,9 @@ class MoC():
                 if ch.component not in self._models:
                     raise ValueError(f"Unknown channel component {ch.component!r}.")
                 component = self._models[ch.component]
-                if isinstance(ch, OutputChannel) and ch.name not in component.shape:
-                    if not isinstance(component, Cognition) or ch.name not in component.readout_ports:
+                if (isinstance(ch, OutputChannel) and ch.name not in component.shape) and (not isinstance(component, Cognition) or ch.name not in component.readout_ports):
                         raise ValueError(f"Missing output port {ch.component}.{ch.name}.")
-                if isinstance(ch, InputChannel) and isinstance(component, Memory):
-                    if component.token_shapes.get(ch.name) != ch.shape:
+                if isinstance(ch, InputChannel) and isinstance(component, Memory) and component.token_shapes.get(ch.name) != ch.shape:
                         raise ValueError(f"Input {ch.name!r} must match the declared memory port.")
 
     async def _read_input(self, channel, read):
@@ -59,28 +81,6 @@ class MoC():
             component.entry[channel.name] = value.detach().to(reference, copy=True)
             next_entry = clock.time() + period
             await asyncio.sleep(max(0, started + period - clock.time()))
-
-    def _fully_connect(self) -> None:
-        """Use one gate per ordered pair with a cognition at either end."""
-        tokens, dims = self._fc_token_shape
-        if tokens <= 0 or dims <= 0:
-            raise ValueError("Fully connected gates require positive tokens and embedding_dims.")
-        cognition_names = sorted(name for name, cog in self._models.items() if isinstance(cog, Cognition))
-        memory_ports = dict.fromkeys(cognition_names, self._fc_token_shape)
-
-        for name, cog in self._models.items():
-            if isinstance(cog, Memory):
-                ports = memory_ports.copy()
-                for ch in (*self.input_channels, *self.output_channels):
-                    if ch.component == name:
-                        ports[ch.name] = cog.token_shape(ch.name)
-                if cog.token_shapes != ports:
-                    cog.set_ports(ports)
-                continue
-            destinations = set(self._models) - {name}
-            external = {ch.name for ch in self.output_channels if ch.component == name}
-            cog.remove_gates([target for target in cog.shape if target not in external and (target not in destinations or cog.token_shape(target) != self._fc_token_shape)])
-            cog.add_gates({target: self._fc_token_shape for target in sorted(destinations) if target not in cog.shape})
 
     def add_cogs(self,cogs:list[Cognition | Memory]) -> None:
         if self._running:
@@ -108,8 +108,6 @@ class MoC():
         self._running=True
         try:
             if self.initflag is False:
-                if self.fc:
-                    self._fully_connect()
                 connections:dict[str,dict[str,int]]={name:{} for name in sorted(self._models)}
                 incoming:dict[str,dict[str,int]]={name:{} for name in self._models}
                 for _,cog in self._models.items():
