@@ -23,8 +23,11 @@ class Gate(nn.Module):
         if tokens.ndim not in (2, 3) or tokens.shape[-2:] != self.token_shape:
             raise ValueError(f"Expected tokens shaped [..., {self.token_shape[0]}, {self.token_shape[1]}].")
         batch_shape = tokens.shape[:-2]
-        sender_hidden = sender_hidden.to(tokens).expand(*batch_shape, -1)
-        receiver_hidden = receiver_hidden.to(tokens).expand(*batch_shape, -1)
+        sender_hidden = sender_hidden.to(tokens)
+        receiver_hidden = receiver_hidden.to(tokens)
+        batch = batch_shape[0] if batch_shape else max(hidden.size(0) if hidden.ndim == 2 else 1 for hidden in (sender_hidden, receiver_hidden))
+        sender_hidden = sender_hidden.expand(batch, -1)
+        receiver_hidden = receiver_hidden.expand(batch, -1)
         context = torch.cat([sender_hidden, receiver_hidden], dim=-1)
         context = self.context_projection(context).unflatten(-1, self.token_shape)
         return self.attention(tokens + context + self.slot_embeddings)
@@ -128,12 +131,24 @@ class Cognition(nn.Module):
         self.hidden=y[1]
         return self._gate_outputs(y[0], X)
 
-    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False):
+    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False, phase: float = 0.0, worker_lock: asyncio.Lock | None = None):
+        if phase:
+            try:
+                await asyncio.wait_for(stopflag.wait(), timeout=phase)
+                return
+            except TimeoutError:
+                pass
         clock = asyncio.get_running_loop()
         deadline = clock.time() + self.interval if self.fixed_publication_rate else 0.0
         while not stopflag.is_set():
             X=self.entry.copy()
-            result = await _worker_step(self, X, inference)
+            if worker_lock is None:
+                result = await _worker_step(self, X, inference)
+            else:
+                async with worker_lock:
+                    if stopflag.is_set():
+                        return
+                    result = await _worker_step(self, X, inference)
             if self.fixed_publication_rate:
                 # Publish on the next clock boundary, even if sampling overran a period.
                 now = clock.time()

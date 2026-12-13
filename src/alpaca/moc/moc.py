@@ -73,8 +73,12 @@ class MoC():
         while not self._stopflag.is_set():
             started = clock.time()
             value = await read()
-            if not isinstance(value, torch.Tensor) or value.shape != channel.shape:
+            if not isinstance(value, torch.Tensor) or value.shape[-len(channel.shape):] != channel.shape:
                 raise ValueError(f"Input {channel.name!r} requires a tensor of shape {channel.shape}.")
+            if value.ndim > len(channel.shape):
+                for component in self._models.values():
+                    if isinstance(component, Cognition) and component.hidden.ndim == 1:
+                        component.hidden = component.hidden.unsqueeze(0).expand(value.size(0), -1).contiguous()
             # A delayed read followed by an immediate one must still respect the entry rate.
             if clock.time() < next_entry:
                 await asyncio.sleep(next_entry - clock.time())
@@ -94,6 +98,33 @@ class MoC():
         for cog in cogs:
             self._models.pop(cog)
         self.initflag=False
+    async def initialize(self, *, timeout: float = 30.0) -> None:
+        if self._running:
+            raise RuntimeError("Stop MoC before initializing it.")
+        if timeout <= 0:
+            raise ValueError("Initialization timeout must be positive.")
+        sources = {}
+        for channel in self.input_channels:
+            async def source(channel=channel):
+                return torch.zeros(channel.shape)
+            sources[channel.name] = source
+        run_task = asyncio.create_task(self.run(sources=sources))
+
+        async def published():
+            while True:
+                if run_task.done():
+                    await run_task
+                    raise RuntimeError("MoC stopped before every cognition published.")
+                if self.initflag and all(not isinstance(component, Cognition) or component.y is not None for component in self._models.values()):
+                    return
+                await asyncio.sleep(0.001)
+
+        try:
+            await asyncio.wait_for(published(), timeout=timeout)
+        finally:
+            await self.stop()
+            await run_task
+
     async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,on_output: Callable[[OutputChannel, OutputValue], Awaitable[None]] | None = None, inference: bool = False):
         """Run the graph and its external input readers until stopped."""
 
@@ -122,7 +153,7 @@ class MoC():
                         if target not in self._models:
                             raise ValueError(f"{cog.name!r} targets unknown cognition {target!r}.")
                         receiver = self._models[target]
-                        if isinstance(receiver, Memory) and receiver.shape.get(cog.name) != width:
+                        if isinstance(receiver, Memory) and (receiver.token_shapes.get(cog.name) is None or receiver.token_shapes[cog.name][0] * receiver.token_shapes[cog.name][1] != width):
                             raise ValueError(f"{cog.name!r} -> {target!r} must match Memory's declared input width.")
                         connections[cog.name][target] = width
                         incoming[target][cog.name] = width
@@ -130,7 +161,7 @@ class MoC():
                 # Allocate each input separately, on its receiver's device/dtype.
                 entries:dict[str,dict[str,torch.Tensor]]={}
                 for name,cog in self._models.items():
-                    layout = {k: v for k, v in cog.shape.items() if k in self._models} if isinstance(cog, Memory) else incoming[name]
+                    layout = {k: shape[0] * shape[1] for k, shape in cog.token_shapes.items() if k in self._models} if isinstance(cog, Memory) else incoming[name]
                     reference = next(cog.parameters(), None)
                     if reference is None:
                         reference = next((buffer for buffer in cog.buffers() if buffer.is_floating_point()), None)
@@ -190,9 +221,12 @@ class MoC():
 
             async with asyncio.TaskGroup() as group:
                 options = {"inference": True} if inference else {}
-                for name, cog in self._models.items():
+                worker_lock = asyncio.Lock()
+                component_count = len(self._models)
+                for index, (name, cog) in enumerate(self._models.items()):
                     callback = publish if on_output is not None and name in by_sender else self._refresh_entries
-                    group.create_task(cog.run(self._stopflag, on_step=callback, **options), name=name)
+                    phase = index * cog.interval / component_count
+                    group.create_task(cog.run(self._stopflag, on_step=callback, phase=phase, worker_lock=worker_lock, **options), name=name)
                 for ch in self.input_channels:
                     channel_tasks.add(group.create_task(self._read_input(ch, sources[ch.name]), name=f"input:{ch.name}"))
                 if self.input_channels or (self.output_channels and on_output is not None):
@@ -230,7 +264,7 @@ class MoC():
             self._models[target].entry[source] = value
 
         hidden_key = "HIDDEN_" + source
-        hidden = sender.hidden if isinstance(sender, Cognition) else sender.context.flatten()
+        hidden = sender.hidden if isinstance(sender, Cognition) else sender.context.flatten(start_dim=-2)
         for cog in self._models.values():
             if isinstance(cog, Cognition):
                 cog.entry[hidden_key] = hidden

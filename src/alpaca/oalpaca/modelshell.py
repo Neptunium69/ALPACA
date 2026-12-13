@@ -186,7 +186,7 @@ class InferenceShell:
         self.session_names[session_id] = session_root
         self.live_sessions[session_id] = Session(
             session_root,
-            deepcopy(self.model),
+            MoCManager(deepcopy(self.model.model)),
             name,
             self.model.model_name,
             self.channels,
@@ -203,7 +203,7 @@ class InferenceShell:
         creation_time = now.strftime("%Y%m%d%H%M%S")
         session = Session(
             directory,
-            deepcopy(self.model),
+            MoCManager(deepcopy(self.model.model)),
             f"session_{creation_time}_{self.next_id}",
             self.model.model_name,
             self.channels,
