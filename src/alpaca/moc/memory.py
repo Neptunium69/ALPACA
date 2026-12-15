@@ -268,16 +268,17 @@ class Memory(nn.Module):
         previous_index = self.edge_index
         previous_state = self.edge_weight_state
         initial = self.edge_weight_init.expand(source.numel()).contiguous()
-        if previous_index.size(1) and previous_state.numel() == previous_index.size(1):
+        if previous_index.size(1) and previous_state.shape[-1] == previous_index.size(1):
             previous_keys = previous_index[0] * self.positions.size(0) + previous_index[1]
             keys = source * self.positions.size(0) + target
             locations = torch.searchsorted(previous_keys, keys)
             in_bounds = locations < previous_keys.numel()
             safe_locations = locations.clamp(max=previous_keys.numel() - 1)
             matched = in_bounds & (previous_keys[safe_locations] == keys)
-            state = torch.where(matched, previous_state[safe_locations], initial)
+            previous = previous_state[:, safe_locations] if previous_state.ndim == 2 else previous_state[safe_locations]
+            state = torch.where(matched, previous, initial)
         else:
-            state = initial.clone()
+            state = initial.unsqueeze(0).expand(previous_state.size(0), -1).clone() if previous_state.ndim == 2 else initial.clone()
 
         delta = (positions[source] - positions[target]) / self.connection_radius
         self.edge_index = torch.stack((source, target))
@@ -311,7 +312,8 @@ class Memory(nn.Module):
         unknown = set(inputs).difference(self.token_shapes)
         if unknown:
             raise ValueError(f"Unknown memory input sources: {sorted(unknown)}")
-        fused = self.positions.new_zeros(self.token_slots, self.embedding_dims)
+        batch_size = max((data.size(0) for data in inputs.values() if data.ndim == 3), default=0)
+        fused = self.positions.new_zeros((batch_size, self.token_slots, self.embedding_dims) if batch_size else (self.token_slots, self.embedding_dims))
         for key, encoder in self.token_encoders.items():
             if key not in inputs:
                 continue
@@ -320,24 +322,30 @@ class Memory(nn.Module):
                 raise TypeError(f"Input {key!r} must be a tensor.")
             token_shape = self.token_shapes[key]
             width = token_shape[0] * token_shape[1]
-            if data.shape == token_shape:
-                pass
-            elif data.numel() == width:
-                data = data.reshape(token_shape)
-            elif data.numel() == token_shape[1]:
-                data = data.unsqueeze(0).expand(token_shape)
-            else:
-                raise ValueError(f"Input {key!r} must have shape {token_shape} or flat width {width}.")
             data = data.to(device=self.positions.device, dtype=self.positions.dtype)
-            fused = fused + encoder(data.reshape(-1)).reshape(self.token_slots, self.embedding_dims)
+            if data.ndim == 3 and data.shape[-2:] == token_shape:
+                encoded = encoder(data.reshape(data.size(0), -1)).reshape(data.size(0), self.token_slots, self.embedding_dims)
+                if data.size(0) == 1 and batch_size > 1:
+                    encoded = encoded.expand(batch_size, -1, -1)
+            else:
+                if data.shape == token_shape:
+                    pass
+                elif data.numel() == width:
+                    data = data.reshape(token_shape)
+                elif data.numel() == token_shape[1]:
+                    data = data.unsqueeze(0).expand(token_shape)
+                else:
+                    raise ValueError(f"Input {key!r} must have shape {token_shape} or flat width {width}.")
+                encoded = encoder(data.reshape(-1)).reshape(self.token_slots, self.embedding_dims)
+            fused = fused + encoded
         return fused
 
     def _common_tokens(self, inputs: torch.Tensor) -> torch.Tensor:
         width = self.token_slots * self.embedding_dims
-        if inputs.shape == (width,):
-            inputs = inputs.reshape(self.token_slots, self.embedding_dims)
-        elif inputs.shape != (self.token_slots, self.embedding_dims):
-            raise ValueError(f"Encoded memory input must have shape {(self.token_slots, self.embedding_dims)} or flat width {width}.")
+        if inputs.ndim in (1, 2) and inputs.shape[-1] == width:
+            inputs = inputs.reshape(*inputs.shape[:-1], self.token_slots, self.embedding_dims)
+        elif inputs.shape[-2:] != (self.token_slots, self.embedding_dims):
+            raise ValueError(f"Encoded memory input must have shape [..., {self.token_slots}, {self.embedding_dims}] or flat width {width}.")
         return inputs.to(device=self.positions.device, dtype=self.positions.dtype)
 
     def _modulation(self, value: float | torch.Tensor, count: int) -> torch.Tensor:
@@ -358,19 +366,37 @@ class Memory(nn.Module):
         layer_outputs = []
         for weight, bias in zip(weights, biases):
             layer_inputs.append(inputs)
-            inputs = F.gelu(torch.einsum("nsd,nde->nse", inputs, weight) + bias[:, None, :])
+            if inputs.ndim == 3:
+                inputs = torch.einsum("nsd,nde->nse", inputs, weight) + bias[:, None, :]
+            elif weight.ndim == 3:
+                inputs = torch.einsum("bnsd,nde->bnse", inputs, weight) + bias[None, :, None, :]
+            else:
+                inputs = torch.einsum("bnsd,bnde->bnse", inputs, weight) + bias[None, :, None, :]
+            inputs = F.gelu(inputs)
             layer_outputs.append(inputs)
         return inputs, torch.stack(layer_inputs), torch.stack(layer_outputs)
 
     @torch.no_grad()
     def _update_neuron_weights(self,local: torch.Tensor,message: torch.Tensor,modulation: float | torch.Tensor) -> torch.Tensor:
-        features = torch.stack((local.mean(dim=(-2, -1)),message.mean(dim=(-2, -1)),(local - message).abs().mean(dim=(-2, -1)),self._modulation(modulation, local.size(1))[None, :].expand(self.m, -1)),dim=-1)
+        batched = local.ndim == 5
+        neuron_axis = 2 if batched else 1
+        modulation_values = self._modulation(modulation, local.size(neuron_axis))
+        if batched:
+            modulation_values = modulation_values[None, None, :].expand(self.m, local.size(1), -1)
+        else:
+            modulation_values = modulation_values[None, :].expand(self.m, -1)
+        features = torch.stack((local.mean(dim=(-2, -1)),message.mean(dim=(-2, -1)),(local - message).abs().mean(dim=(-2, -1)),modulation_values),dim=-1)
         write, retain = self.neuron_plasticity(features)
-        correlation = torch.einsum("mnsd,mnse->mnde", local, message) / self.token_slots
+        if batched:
+            correlation = torch.einsum("mbnsd,mbnse->bmnde", local, message) / self.token_slots
+            write = write.permute(1, 0, 2)[:, :, :, None, None]
+            retain = retain.permute(1, 0, 2)[:, :, :, None, None]
+        else:
+            correlation = torch.einsum("mnsd,mnse->mnde", local, message) / self.token_slots
+            write = write[:, :, None, None]
+            retain = retain[:, :, None, None]
         norm = correlation.square().sum(dim=(-2, -1), keepdim=True).sqrt()
         correlation = correlation / norm.clamp_min(torch.finfo(correlation.dtype).eps)
-        write = write[:, :, None, None]
-        retain = retain[:, :, None, None]
         updated = (retain * self.neuron_weight_state+ (1 - retain) * self.initial_neuron_weight+ self.plasticity_rate * write * correlation)
         return updated.clamp(-self.weight_clip, self.weight_clip)
 
@@ -379,9 +405,15 @@ class Memory(nn.Module):
         source, target = self.edge_index
         if source.numel() == 0:
             return self.edge_weight_state
-        pre = message[source].flatten(start_dim=-2)
-        post = activity[target].flatten(start_dim=-2)
-        features = torch.stack((pre.mean(dim=-1),post.mean(dim=-1),(pre - post).abs().mean(dim=-1),self._modulation(modulation, source.numel())),dim=-1,)
+        if message.ndim == 4:
+            pre = message[:, source].flatten(start_dim=-2)
+            post = activity[:, target].flatten(start_dim=-2)
+            modulation_values = self._modulation(modulation, source.numel())[None, :].expand(message.size(0), -1)
+        else:
+            pre = message[source].flatten(start_dim=-2)
+            post = activity[target].flatten(start_dim=-2)
+            modulation_values = self._modulation(modulation, source.numel())
+        features = torch.stack((pre.mean(dim=-1),post.mean(dim=-1),(pre - post).abs().mean(dim=-1),modulation_values),dim=-1,)
         write, retain = self.edge_plasticity(features)
         numerator = (pre * post).sum(dim=-1)
         denominator = pre.norm(dim=-1) * post.norm(dim=-1)
@@ -392,12 +424,12 @@ class Memory(nn.Module):
     def step(self, inputs: Mapping[str, torch.Tensor] | torch.Tensor, dt: float = 0.001, *, modulation: float | torch.Tensor = 0.0) -> dict[str, torch.Tensor]:
         if isinstance(inputs, Mapping):
             inputs = {name: value for name, value in inputs.items() if not name.startswith("HIDDEN_")}
-            batched = any(value.ndim == 3 for value in inputs.values())
+            batched = self.token_state.ndim == 4 or any(value.ndim == 3 for value in inputs.values())
         else:
-            batched = inputs.ndim == 3
+            batched = self.token_state.ndim == 4 or inputs.ndim == 3
         if not batched:
             return self._step_impl(inputs, dt, modulation=modulation)
-        batch_size = next(value.size(0) for value in inputs.values() if value.ndim == 3) if isinstance(inputs, Mapping) else inputs.size(0)
+        batch_size = self.token_state.size(0) if self.token_state.ndim == 4 else next(value.size(0) for value in inputs.values() if value.ndim == 3) if isinstance(inputs, Mapping) else inputs.size(0)
         static_buffers = dict(self.named_buffers())
         state_dims = {
             "token_state": 3,
@@ -405,29 +437,14 @@ class Memory(nn.Module):
             "edge_weight_state": 1,
             "context": 2,
         }
-        dynamic = {}
         for key, dims in state_dims.items():
             value = static_buffers[key]
             if value.ndim == dims:
                 value = value.unsqueeze(0)
             if value.ndim != dims + 1 or value.size(0) not in (1, batch_size):
                 raise ValueError(f"Batched memory state {key!r} has incompatible shape {tuple(value.shape)}.")
-            dynamic[key] = value.expand(batch_size, *([-1] * dims))
-        results = []
-        for index in range(batch_size):
-            sample_inputs = {name: value[0 if value.size(0) == 1 else index] if value.ndim == 3 else value for name, value in inputs.items()} if isinstance(inputs, Mapping) else inputs[index]
-            for key, value in dynamic.items():
-                setattr(self, key, value[index])
-            sample_outputs = self._step_impl(sample_inputs, dt=dt, modulation=modulation)
-            results.append((sample_outputs, {key: getattr(self, key) for key in dynamic}))
-        outputs = {key: torch.stack([result[0][key] for result in results]) for key in results[0][0]}
-        state = {key: torch.stack([result[1][key] for result in results]) for key in dynamic}
-        self.token_state = state["token_state"]
-        self.neuron_weight_state = state["neuron_weight_state"]
-        self.edge_weight_state = state["edge_weight_state"]
-        self.context = state["context"]
-        self.y = outputs
-        return outputs
+            setattr(self, key, value.expand(batch_size, *([-1] * dims)))
+        return self._step_impl(inputs, dt=dt, modulation=modulation)
 
     def _step_impl(self, inputs: Mapping[str, torch.Tensor] | torch.Tensor, dt: float = 0.001, *, modulation: float | torch.Tensor = 0.0) -> dict[str, torch.Tensor]:
         """Advance one discrete memory step and return destination token tensors."""
@@ -436,13 +453,22 @@ class Memory(nn.Module):
         external = self._fuse(inputs) if isinstance(inputs, Mapping) else self._common_tokens(inputs)
         self._prepare_graph()
 
-        local = self.token_state + self.external_write[:, None, None] * external[None, :, :]
+        batched = self.token_state.ndim == 4
+        if batched and external.ndim == 2:
+            external = external.unsqueeze(0).expand(self.token_state.size(0), -1, -1)
+        if batched:
+            local = self.token_state + self.external_write[None, :, None, None] * external[:, None, :, :]
+        else:
+            local = self.token_state + self.external_write[:, None, None] * external[None, :, :]
         static_message, _, _ = self._apply_neuron_layers(local, self.static_neuron_weight, self.static_neuron_bias)
         message, memory_inputs, memory_outputs = self._apply_neuron_layers(static_message, self.neuron_weight_state, self.neuron_bias)
         source, target = self.edge_index
         strength = (self.edge_proximity* self.send_weight[source]* self.receive_weight[target]* self.edge_weight_state)
         recurrent = torch.zeros_like(local)
-        recurrent.index_add_(0, target, strength[:, None, None] * message[source])
+        if batched:
+            recurrent.index_add_(1, target, strength[:, :, None, None] * message[:, source])
+        else:
+            recurrent.index_add_(0, target, strength[:, None, None] * message[source])
         activity = self.activity_norm(local + recurrent)
 
         if self.plasticity_enabled:
@@ -452,8 +478,12 @@ class Memory(nn.Module):
             neuron_weight_state = self.neuron_weight_state
             edge_weight_state = self.edge_weight_state
 
-        readout = (self.read_weight[:, None, None] * activity).sum(dim=0)
-        outputs = {key: self.token_decoders[key](readout.reshape(-1)).reshape(token_shape) for key, token_shape in self.output_token_shapes.items()}
+        if batched:
+            readout = (self.read_weight[None, :, None, None] * activity).sum(dim=1)
+            outputs = {key: self.token_decoders[key](readout.reshape(readout.size(0), -1)).reshape(readout.size(0), *token_shape) for key, token_shape in self.output_token_shapes.items()}
+        else:
+            readout = (self.read_weight[:, None, None] * activity).sum(dim=0)
+            outputs = {key: self.token_decoders[key](readout.reshape(-1)).reshape(token_shape) for key, token_shape in self.output_token_shapes.items()}
         self.token_state = activity
         self.neuron_weight_state = neuron_weight_state
         self.edge_weight_state = edge_weight_state
@@ -510,7 +540,7 @@ class Memory(nn.Module):
                 setattr(self, name, torch.empty_like(value, device=self.positions.device))
         super()._load_from_state_dict(state_dict,prefix,local_metadata,strict,missing_keys,unexpected_keys,error_msgs)
 
-    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False, phase: float = 0.0, worker_lock: asyncio.Lock | None = None):
+    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False, phase: float = 0.0, worker_lock: asyncio.Lock | None = None, autocast: torch.dtype | None = None, device_type: str = "cpu"):
         if self._running:
             raise RuntimeError("Memory is already running.")
         self._running = True
@@ -524,12 +554,12 @@ class Memory(nn.Module):
             while not stopflag.is_set():
                 inputs = self.entry.copy()
                 if worker_lock is None:
-                    await _worker_step(self.step, inputs, inference)
+                    await _worker_step(self.step, inputs, inference, autocast, device_type)
                 else:
                     async with worker_lock:
                         if stopflag.is_set():
                             return
-                        await _worker_step(self.step, inputs, inference)
+                        await _worker_step(self.step, inputs, inference, autocast, device_type)
                 if on_step is not None:
                     publication = on_step(self.name)
                     if isawaitable(publication):

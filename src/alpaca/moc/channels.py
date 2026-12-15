@@ -36,10 +36,16 @@ class OutputSample:
     value: OutputValue
 
 
-async def _worker_step(function, inputs, inference):
+async def _worker_step(function, inputs, inference, autocast=None, device_type="cpu"):
     """Finish the active thread before releasing the graph on cancellation."""
     if inference:
         function = torch.no_grad()(function)
+    if autocast is not None:
+        wrapped = function
+        def run_with_autocast(inputs):
+            with torch.autocast(device_type=device_type, dtype=autocast):
+                return wrapped(inputs)
+        function = run_with_autocast
     task = asyncio.create_task(asyncio.to_thread(function, inputs))
     try:
         return await asyncio.shield(task)

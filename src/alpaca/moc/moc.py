@@ -65,8 +65,8 @@ class MoC():
                         raise ValueError(f"Input {ch.name!r} must match the declared memory port.")
 
     async def _read_input(self, channel, read):
-        component = self._models[channel.component]
-        reference = component.entry[channel.name]
+        receiver = self._models[channel.component]
+        reference = receiver.entry[channel.name]
         clock = asyncio.get_running_loop()
         period = 1 / channel.rate_hz
         next_entry = clock.time()
@@ -82,7 +82,7 @@ class MoC():
             # A delayed read followed by an immediate one must still respect the entry rate.
             if clock.time() < next_entry:
                 await asyncio.sleep(next_entry - clock.time())
-            component.entry[channel.name] = value.detach().to(reference, copy=True)
+            receiver.entry[channel.name] = value.detach().to(reference, copy=True)
             next_entry = clock.time() + period
             await asyncio.sleep(max(0, started + period - clock.time()))
 
@@ -125,7 +125,7 @@ class MoC():
             await self.stop()
             await run_task
 
-    async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,on_output: Callable[[OutputChannel, OutputValue], Awaitable[None]] | None = None, inference: bool = False):
+    async def run(self, *, sources: Mapping[str, Callable[[], Awaitable[torch.Tensor]]] | None = None,on_output: Callable[[OutputChannel, OutputValue], Awaitable[None]] | None = None, inference: bool = False, autocast: torch.dtype | None = None):
         """Run the graph and its external input readers until stopped."""
 
         if self._running:
@@ -221,12 +221,15 @@ class MoC():
 
             async with asyncio.TaskGroup() as group:
                 options = {"inference": True} if inference else {}
+                if autocast is not None:
+                    options["autocast"] = autocast
                 worker_lock = asyncio.Lock()
                 component_count = len(self._models)
                 for index, (name, cog) in enumerate(self._models.items()):
                     callback = publish if on_output is not None and name in by_sender else self._refresh_entries
                     phase = index * cog.interval / component_count
-                    group.create_task(cog.run(self._stopflag, on_step=callback, phase=phase, worker_lock=worker_lock, **options), name=name)
+                    device_type = cog.hidden.device.type if isinstance(cog, Cognition) else cog.positions.device.type
+                    group.create_task(cog.run(self._stopflag, on_step=callback, phase=phase, worker_lock=worker_lock, device_type=device_type, **options), name=name)
                 for ch in self.input_channels:
                     channel_tasks.add(group.create_task(self._read_input(ch, sources[ch.name]), name=f"input:{ch.name}"))
                 if self.input_channels or (self.output_channels and on_output is not None):

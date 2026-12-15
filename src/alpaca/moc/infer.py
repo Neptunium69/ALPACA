@@ -103,6 +103,8 @@ class MoCManager:
                 continue
 
             for key, value in _part_tensors(memory, True).items():
+                if (key == "neuron_weight_state" and value.ndim == memory.initial_neuron_weight.ndim + 1) or (key == "edge_weight_state" and value.ndim == 2):
+                    value = value[0]
                 tensors[f"{name}.{key}"] = value.detach().to("cpu", copy=True).contiguous()
 
             graph_flags[name] = memory.get_extra_state()
@@ -163,6 +165,8 @@ class MoCManager:
                         raise ValueError(f"Missing tensor {full_key}.")
                     keys.remove(full_key)
                     value = source.get_tensor(full_key)
+                    if memory_part and key in {"neuron_weight_state", "edge_weight_state"} and value.ndim == target.ndim + 1:
+                        value = value[0]
                     if memory_part and key in _EDGE_BUFFERS:
                         value = value.to(dtype=target.dtype) if key != "edge_index" else value
                     elif torch.nn.parameter.is_lazy(target):

@@ -131,7 +131,7 @@ class Cognition(nn.Module):
         self.hidden=y[1]
         return self._gate_outputs(y[0], X)
 
-    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False, phase: float = 0.0, worker_lock: asyncio.Lock | None = None):
+    async def run(self, stopflag: asyncio.Event, on_step: Callable[[str], Awaitable[None] | None] | None = None, *, inference: bool = False, phase: float = 0.0, worker_lock: asyncio.Lock | None = None, autocast: torch.dtype | None = None, device_type: str = "cpu"):
         if phase:
             try:
                 await asyncio.wait_for(stopflag.wait(), timeout=phase)
@@ -143,12 +143,12 @@ class Cognition(nn.Module):
         while not stopflag.is_set():
             X=self.entry.copy()
             if worker_lock is None:
-                result = await _worker_step(self, X, inference)
+                result = await _worker_step(self, X, inference, autocast, device_type)
             else:
                 async with worker_lock:
                     if stopflag.is_set():
                         return
-                    result = await _worker_step(self, X, inference)
+                    result = await _worker_step(self, X, inference, autocast, device_type)
             if self.fixed_publication_rate:
                 # Publish on the next clock boundary, even if sampling overran a period.
                 now = clock.time()
@@ -459,8 +459,8 @@ class SpatialTokenCognition(Cog1D):
         offset = self.write_content(torch.cat([write, context], dim=-1)) + embedding_gradient
 
         ids = torch.where(mask.bool(), token_id.unsqueeze(-1), ids)
-        positions = torch.lerp(positions, position.unsqueeze(-2), replace.unsqueeze(-1))
-        offsets = torch.lerp(offsets, offset.unsqueeze(-2), replace.unsqueeze(-1))
+        positions = torch.lerp(positions, position.unsqueeze(-2).to(positions), replace.unsqueeze(-1).to(positions))
+        offsets = torch.lerp(offsets, offset.unsqueeze(-2).to(offsets), replace.unsqueeze(-1).to(offsets))
         values = self.codebook(ids) + offsets + self.position_features(positions)
         hidden = self._read(self._scores(proposal, values), values)
         candidates = {}
