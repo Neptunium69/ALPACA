@@ -16,5 +16,14 @@ visualization
 certification.py
 build/
 dist/
+mocha
 *.egg-info/
 .venv/
+.mypy_cache/
+.ruff_cache/
+
+# OS and editor leftovers
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
