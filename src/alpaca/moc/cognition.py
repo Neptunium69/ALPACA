@@ -329,7 +329,7 @@ class ViTCognition(Cog1D):
         if unbatched:
             features = features.squeeze(0)
         if self.input_names:
-            features = torch.cat([features, *(regular[source] for source in self.input_names)], dim=-1)
+            features = torch.cat([features, *(regular[source].flatten() if unbatched else regular[source] for source in self.input_names)], dim=-1)
         tokens, self.hidden = self._unfuse(self.fc1(features))
         return self._gate_outputs(tokens, inputs)
 
